@@ -190,14 +190,14 @@ export function formatCliCapabilities(): string {
   return [
     "默认自动化主路径（按这个走，不要把其它工具当并列主功能）：",
     "- pair_device — 配对",
-    "- observe_screen — 看屏（写选择器时用这个；不要默认 get_ui_tree / capture_screenshot）",
-    "- get_kuaiyou_prompts + get_kuaiyou_schema — 设备权威生成规则与技能契约",
-    "- validate_kuaiyou_skill → push_reactive_skill — 校验并部署（须手机确认）",
-    "- push 可带 run: true（或随后 run_skill wait: true）— 等到结束/失败，返回 log 摘要；失败带截屏",
+    "- observe_screen — 看屏（写选择器时用这个；自绘/游戏界面可配合 ocr_screen / color_probe / probe_selector）",
+    "- get_kuaiyou_prompts + get_kuaiyou_schema — 设备权威生成规则与契约（快游大师 3.0.0+ 推荐 version: 2 的 SkillV2 积木或 compact DSL）",
+    "- validate_kuaiyou_skill → push_reactive_skill — 校验并部署（首次或换目标包名须手机确认）",
+    "- push 可带 run: true（可选 debug: true / args，或随后 run_skill wait: true）— 等到结束/失败，返回 log 摘要；失败带截屏",
     "",
     "领域教练：仅当用户明确要求学习计划 / 领域教练时再用 plans_*，见 Agent Skill「Plans flow」。",
-    "按需工具（list_skills / delete_skill / stop_skill / get_ui_tree 等）完整表见 reference.md。",
-    "说明：部署成功通常只表示 pendingConfirm；须用户在手机上确认。CLI 不能跳过该确认框。",
+    "按需工具（get_skill / hydrate_kuaiyou_skill / list_skills / delete_skill / stop_skill / get_ui_tree 等）完整表见 reference.md。",
+    "说明：首次部署或更换目标包名通常返回 pendingConfirm；须用户在手机上确认（同会话显式开启自动同步后热更新可直接生效）。CLI 不能绕过手机确认。",
   ].join("\n");
 }
 

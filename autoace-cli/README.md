@@ -16,8 +16,8 @@
 ## 要求
 
 - Node.js ≥ 20、npm ≥ 10
-- 手机已安装快游大师，并开启 **MCP 服务**
-- 局域网模式：手机与电脑同一 Wi‑Fi；点击「MCP 服务」可复制给 Agent 的完整连接配置
+- 手机已安装快游大师（**3.0.0+** 完整支持 SkillV2 嵌套积木、紧凑 V2 DSL、视觉探针与 `debug_run`），并开启 **MCP 服务**（技能库顶栏「MCP」胶囊，或 我的 → 应用设置 → 开发者与高阶协同 → 电脑 AI 协同 (MCP)）
+- 局域网模式：手机与电脑同一 Wi‑Fi；点击「复制给 Agent」可获取完整连接配置（亦支持 USB `adb forward` 转发本机端口）
 
 ## 安装 / 配置
 
@@ -47,11 +47,13 @@ env:
 
 CLI **不内置**技能或学习计划 Schema。
 
-- 技能：`get_kuaiyou_schema` → `GET /api/mcp/schema`；`validate_kuaiyou_skill` / `push_reactive_skill` 运行时拉取同一端点。
+- 技能：`get_kuaiyou_schema` → `GET /api/mcp/schema`（默认 V1；快游大师 3.0.0+ 传 `version: 2` 请求 `/api/mcp/schema?version=2` 获取 SkillV2 嵌套积木契约）；`validate_kuaiyou_skill` / `push_reactive_skill` 自动识别 V1 / V2 / 紧凑 V2 DSL，运行时拉取对应契约并联动设备校验。
+- 紧凑 V2 DSL 与视觉探针（3.0.0+）：`hydrate_kuaiyou_skill`（`POST /api/mcp/hydrate`）、`get_skill(format: "compact")`（`GET /api/mcp/skills/{id}?format=compact`）、`ocr_screen`（`/api/mcp/ocr_screen`）、`color_probe`（`/api/mcp/color_probe`）、`probe_selector`（`/api/mcp/probe_selector`）。
+- 调试传参与热更新（3.0.0+）：`run_skill` 与 `push_reactive_skill` 支持 `args`（SkillV2 输入变量覆写）与 `debug: true`（走 `POST /api/mcp/debug_run` 记录结构化 `lastDebugReport`）；若手机本次会话已开启已确认技能热更新，设备返回 `pendingConfirm: false, applied: true` 时 CLI 不再重复等待确认框（首次导入仍必须手机确认）。
 - 生成规则：`get_kuaiyou_prompts` → `GET /api/mcp/prompts`（设备权威；勿缓存/写入仓库；404 请升级 App，禁止用仓内 markdown 兜底）。
 - 领域教练计划：`plans_schema` → `GET /api/mcp/plans/schema`；`plans_validate` / `plans_deploy` 运行时拉取该端点。**禁止**把 `learning-plan.schema.json` 镜像进本仓当权威。
 
-客户端是唯一契约源；未连接设备时不能执行完整契约校验。计划路由需 App 版本支持（与 `feat/mcp-plan-import` 联调）；若设备返回 404，工具会提示当前 App 尚未暴露该路由。
+客户端是唯一契约源；未连接设备时不能执行完整契约校验。若设备返回 `404`（旧版 App 未暴露新路由）或 `426`（技能依赖更高版本 App，如 `needs_upgrade`），工具会明确提示升级手机端快游大师。
 
 ### 配对与会话开场
 

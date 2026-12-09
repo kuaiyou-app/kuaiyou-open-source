@@ -13,14 +13,17 @@ const DEFAULT_TEXT_RESPONSE_LIMIT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_IMAGE_RESPONSE_LIMIT_BYTES = 12 * 1024 * 1024;
 const DEFAULT_POST_RESPONSE_LIMIT_BYTES = 512 * 1024;
 
-/** Non-2xx response. Carries the status so callers can tell a missing route
- *  (404) apart from an unreachable device or a rejected pairing code. */
+/** Non-2xx response. Carries the status (and optional bounded error body) so
+ *  callers can tell a missing route (404 plain text) apart from a missing
+ *  resource or a rejected pairing code. */
 export class HttpStatusError extends Error {
   readonly status: number;
-  constructor(status: number, statusText: string) {
+  readonly body: string;
+  constructor(status: number, statusText: string, body = "") {
     super(`HTTP ${status} ${statusText}`);
     this.name = "HttpStatusError";
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -285,7 +288,7 @@ export async function ensureDevicePaired(
     lastPairBody = "";
     return { reusedSession: false, legacyNoPairRoute: true, body: "" };
   }
-  throw new HttpStatusError(res.status, res.statusText || res.body.slice(0, 200));
+  throw new HttpStatusError(res.status, res.statusText || res.body.slice(0, 200), res.body);
 }
 
 // fetch() whose timeout covers the full response *including body consumption*.
@@ -298,7 +301,10 @@ export async function httpGetText(
 ): Promise<string> {
   return withAbort(timeoutMs, async (signal) => {
     const res = await fetch(url, { signal, headers: authHeaders() });
-    if (!res.ok) throw new HttpStatusError(res.status, res.statusText);
+    if (!res.ok) {
+      const errorBody = await readBodyTextOrEmpty(res, Math.min(maxBytes, 64 * 1024));
+      throw new HttpStatusError(res.status, res.statusText, errorBody);
+    }
     return (await readBodyLimited(res, maxBytes)).toString("utf8");
   });
 }
@@ -310,7 +316,10 @@ export async function httpGetBuffer(
 ): Promise<Buffer> {
   return withAbort(timeoutMs, async (signal) => {
     const res = await fetch(url, { signal, headers: authHeaders() });
-    if (!res.ok) throw new HttpStatusError(res.status, res.statusText);
+    if (!res.ok) {
+      const errorBody = await readBodyTextOrEmpty(res, 64 * 1024);
+      throw new HttpStatusError(res.status, res.statusText, errorBody);
+    }
     return readBodyLimited(res, maxBytes);
   });
 }

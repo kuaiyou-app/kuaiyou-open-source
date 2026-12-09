@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {
   PHONE_CONFIRM_NOTICE,
   asBool,
+  bodyIndicatesAppliedImmediately,
   bodyIndicatesPendingConfirm,
   formatDebugLoopText,
   isAlreadyRunningFailure,
@@ -225,4 +226,20 @@ test("formatDebugLoopText is honest about phone confirmation", () => {
   assert.match(text, /screenshot of the phone/);
   assert.ok(text.includes(PHONE_CONFIRM_NOTICE.split("\n")[0]));
   assert.doesNotMatch(text, /already skipped|免确认已生效/);
+});
+
+test("bodyIndicatesAppliedImmediately detects 3.0.0 hot-reload responses only", () => {
+  assert.equal(
+    bodyIndicatesAppliedImmediately(JSON.stringify({ status: "ok", pendingConfirm: false, applied: true })),
+    true
+  );
+  assert.equal(
+    bodyIndicatesAppliedImmediately(JSON.stringify({ status: "ok", pendingConfirm: true, applied: false })),
+    false
+  );
+  assert.equal(
+    bodyIndicatesAppliedImmediately(JSON.stringify({ status: "ok", pendingConfirm: false })),
+    false
+  );
+  assert.equal(bodyIndicatesAppliedImmediately("not json"), false);
 });
