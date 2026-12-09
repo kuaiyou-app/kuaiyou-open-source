@@ -680,12 +680,13 @@ test("observe_screen returns a screenshot plus compact interactive nodes", async
       res.end(JSON.stringify({ status: "ok" }));
       return;
     }
-    if (req.url === "/api/mcp/ui_tree") {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    if (pathname === "/api/mcp/ui_tree") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(tree));
       return;
     }
-    if (req.url === "/api/mcp/screenshot") {
+    if (pathname === "/api/mcp/screenshot") {
       res.writeHead(200, { "Content-Type": "image/png" });
       res.end(PNG_1X1);
       return;
@@ -1066,7 +1067,7 @@ test("run_skill wait=true attaches a screenshot when the skill fails", async () 
       res.end("ERROR tap missed\n");
       return;
     }
-    if (req.url === "/api/mcp/screenshot") {
+    if (req.url && req.url.startsWith("/api/mcp/screenshot")) {
       res.writeHead(200, { "Content-Type": "image/png" });
       res.end(PNG_1X1);
       return;

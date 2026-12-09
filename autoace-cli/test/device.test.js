@@ -14,9 +14,12 @@ const {
   addressToBaseUrl,
   clearDevicePairingSession,
   clearSessionDeviceOverride,
+  deviceHasCapability,
   ensureDevicePaired,
   ensureDeviceReachable,
+  getCachedDeviceHealth,
   httpGetBuffer,
+  httpGetBufferWithHeaders,
   httpGetText,
   isDeviceUnreachable,
   persistPairedDevice,
@@ -290,5 +293,66 @@ test("ensureDeviceReachable hanging health is disconnect and does not follow up 
   } finally {
     await closeServer(server);
     clearSessionDeviceOverride();
+  }
+});
+
+test("ensureDeviceReachable caches health capabilities and bindMode and clears on session reset", async () => {
+  clearSessionDeviceOverride();
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        status: "ok",
+        protocolVersion: "2.0",
+        bindMode: "loopback",
+        lanReachable: false,
+        capabilities: ["skills", "pending", "components"],
+      })
+    );
+  });
+  await listen(server);
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    await ensureDeviceReachable(baseUrl);
+    assert.equal(deviceHasCapability("pending", baseUrl), true);
+    assert.equal(deviceHasCapability("components", baseUrl), true);
+    assert.equal(deviceHasCapability("nonexistent", baseUrl), false);
+    const snap = getCachedDeviceHealth(baseUrl);
+    assert.equal(snap.bindMode, "loopback");
+    assert.equal(snap.lanReachable, false);
+
+    clearDevicePairingSession();
+    assert.equal(deviceHasCapability("pending", baseUrl), false);
+    assert.equal(getCachedDeviceHealth(baseUrl), undefined);
+  } finally {
+    await closeServer(server);
+    clearSessionDeviceOverride();
+  }
+});
+
+test("httpGetBufferWithHeaders preserves response bytes and lowercased screen metadata headers", async () => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "image/png",
+      "X-Screen-Width": "1440",
+      "X-Screen-Height": "3216",
+      "X-Orientation": "portrait",
+      "X-Foreground-Package": "com.example.test",
+    });
+    res.end(png);
+  });
+  await listen(server);
+  const { port } = server.address();
+  try {
+    const res = await httpGetBufferWithHeaders(`http://127.0.0.1:${port}/api/mcp/screenshot`);
+    assert.deepEqual(res.buffer, png);
+    assert.equal(res.headers["x-screen-width"], "1440");
+    assert.equal(res.headers["x-screen-height"], "3216");
+    assert.equal(res.headers["x-orientation"], "portrait");
+    assert.equal(res.headers["x-foreground-package"], "com.example.test");
+  } finally {
+    await closeServer(server);
   }
 });

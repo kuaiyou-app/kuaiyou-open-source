@@ -9,6 +9,7 @@ import {
   type ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { randomUUID } from "crypto";
 import * as fs from "fs/promises";
 import {
   detectSkillPayloadFormat,
@@ -33,8 +34,10 @@ import { enhanceUiNodes, formatObserveSummary, summarizeScreenTree } from "./obs
 import {
   PHONE_CONFIRM_NOTICE,
   asBool,
-  bodyIndicatesAppliedImmediately,
   formatDebugLoopText,
+  parseDeployResponse,
+  parsePendingStatus,
+  recentPendingItemKey,
   resolveWaitTimeoutMs,
   startThenWaitForSkill,
   type FailureScreenshot,
@@ -46,10 +49,12 @@ import {
   HttpStatusError,
   addressToBaseUrl,
   clearDevicePairingSession,
+  deviceHasCapability,
   ensureDevicePaired,
   ensureDeviceReachable,
   httpGetText,
   httpGetBuffer,
+  httpGetBufferWithHeaders,
   httpPostJson,
   httpPostForm,
   isDeviceUnreachable,
@@ -176,7 +181,7 @@ function deviceRejected(what: string, status: number, body: string, logs: string
   // and the ternary chain had already picked up a duplicated branch.
   const hints: Record<number, string> = {
     401: `The pairing code was rejected. It is regenerated every time the MCP service restarts — copy the current one from the App.`,
-    403: `The device refused the request origin or host. Point KUAIYOU_DEVICE_IP at the exact address the App shows.`,
+    403: `The device refused the request (protected official/read-only asset, or forbidden origin/host). Check errorCode/errorMessage below; if host-related, point KUAIYOU_DEVICE_IP at the exact address the App shows.`,
     404: `The device has no such route or resource (an older App build, or the skill id does not exist).`,
     409: `The device refused to store this: usually the skill or learning-plan quota is full. Delete an unused item (delete_skill / plans_delete) or upgrade, then push again.`,
     413: `The request payload exceeded the device's 2MB size limit.`,
@@ -303,8 +308,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_kuaiyou_prompts",
         description:
-          "Fetch App generation rules via GET /api/mcp/prompts (skill template + per-scenario plan outlines + hydrate). Authority is the device only — never cache or commit the payload; ignore unknown fields. 404 means upgrade the App; do not use repo markdown as a fallback.",
-        inputSchema: { type: "object", properties: {} },
+          'Fetch App generation rules via GET /api/mcp/prompts (skill template + per-scenario plan outlines + hydrate). Pass scope="compact" when authoring skills to save ~70% tokens. Authority is the device only — never cache or commit the payload; ignore unknown fields. 404 means upgrade the App; do not use repo markdown as a fallback.',
+        inputSchema: {
+          type: "object",
+          properties: {
+            scope: {
+              type: "string",
+              enum: ["compact", "skill", "plan", "all"],
+              description:
+                'Optional prompt slice: "compact" (recommended for writing skills, ~70% smaller), "skill", "plan", or "all". Omit for full payload; older Apps ignore unknown query params.',
+            },
+          },
+        },
       },
       {
         name: "pair_device",
@@ -373,7 +388,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "push_reactive_skill",
         description:
-          "Validate (v1, v2 SkillV2, or compact V2 DSL) then deploy a skill JSON over the LAN HTTP channel. skillJson accepts the same JSON string or .json file path as validate_kuaiyou_skill. Optional run=true starts the skill after deploy (debug=true uses /api/mcp/debug_run for V2 step trace; args passes V2 input variables) and waits until it stops or fails. First deploy or target package change still requires phone confirmation; this CLI cannot bypass it.",
+          "Validate (v1, v2 SkillV2, or compact V2 DSL) then deploy a skill JSON over the LAN/USB HTTP channel. skillJson accepts the same JSON string or .json file path as validate_kuaiyou_skill. If the skillId collides with a protected official/market asset, the device auto-remaps to a new effective skillId — always use the returned skillId. Optional run=true starts the skill after deploy (tracking /api/mcp/pending when supported so user rejection exits immediately, reusing a single-call idempotencyKey to prevent duplicate runs, debug=true for V2 step trace, args for V2 input variables) and waits until it stops or fails. First deploy or target package change still requires phone confirmation; this CLI cannot bypass it.",
         inputSchema: {
           type: "object",
           properties: {
@@ -400,6 +415,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description:
                 "Optional key-value input variable overrides for SkillV2 input parameters when run=true (Kuaiyou Master 3.0.0+).",
             },
+            idempotencyKey: {
+              type: "string",
+              maxLength: 128,
+              description:
+                "Optional idempotency key passed to /api/mcp/run or /api/mcp/debug_run when run=true. When omitted and run=true, a per-call key (cli_<uuid>) is generated automatically to prevent duplicate execution across confirm retries.",
+            },
             timeoutMs: {
               type: "integer",
               minimum: 1000,
@@ -411,10 +432,37 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         },
       },
       {
+        name: "get_pending_confirm",
+        description:
+          "Read-only query of the device's MCP pending confirmation queue (GET /api/mcp/pending): returns queueLength, head pending item (with ticket, assetId, securityWarningReason), and recent terminal outcomes (CONFIRMED / REJECTED / FAILED with ticket & persistedSkillId).",
+        inputSchema: { type: "object", properties: {} },
+      },
+      {
         name: "observe_screen",
         description:
-          "Preferred look-at-the-phone tool: screenshot plus a compact list of interactive nodes (text/id/bounds/centerPct) and current package. Use this before writing selectors. Fall back to get_ui_tree only when you need the full dump.",
-        inputSchema: { type: "object", properties: {} },
+          "Preferred look-at-the-phone tool: resized screenshot (default maxWidth=540, quality=65) plus a compact list of interactive nodes (default compact=true UI tree, ~70% smaller, with text/id/bounds/centerPct/orientation) and current package. Pass compact=false when exact pixel bounds are needed. Fall back to get_ui_tree only when you need the raw dump.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            compact: {
+              type: "boolean",
+              description:
+                "Request compact UI tree (?compact=true, default true). Pass false when you need exact raw pixel bounds.",
+            },
+            maxWidth: {
+              type: "integer",
+              minimum: 240,
+              maximum: 2160,
+              description: "Optional max screenshot width in px (240..2160, default 540).",
+            },
+            quality: {
+              type: "integer",
+              minimum: 30,
+              maximum: 95,
+              description: "Optional JPEG quality (30..95, default 65).",
+            },
+          },
+        },
       },
       {
         name: "ocr_screen",
@@ -502,25 +550,52 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_ui_tree",
         description:
-          "Full UI node tree from GET /api/mcp/ui_tree. Prefer observe_screen for authoring; this dump is large and may include sensitive on-screen text.",
+          "UI node tree from GET /api/mcp/ui_tree (full dump by default; pass compact=true to prune empty layout containers). Prefer observe_screen for authoring; full dumps are large and may include sensitive on-screen text.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            compact: {
+              type: "boolean",
+              description: "Optional compact pruning mode (?compact=true). Default false for backward compatibility.",
+            },
+          },
         },
       },
       {
         name: "capture_screenshot",
         description:
-          "Fetch the current screen screenshot only. Prefer observe_screen when authoring skills (screenshot + interactive nodes together).",
+          "Fetch the current screen screenshot only (with optional maxWidth/quality and screen metadata headers when supported). Prefer observe_screen when authoring skills (screenshot + interactive nodes together).",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            maxWidth: {
+              type: "integer",
+              minimum: 240,
+              maximum: 2160,
+              description: "Optional max screenshot width in px (240..2160).",
+            },
+            quality: {
+              type: "integer",
+              minimum: 30,
+              maximum: 95,
+              description: "Optional JPEG quality (30..95).",
+            },
+          },
         },
       },
       {
         name: "list_skills",
-        description: "List skills installed on the device (GET /api/mcp/skills, includes schemaVersion on 3.0.0+).",
-        inputSchema: { type: "object", properties: {} },
+        description:
+          "List skills installed on the device (GET /api/mcp/skills; includes quota, schemaVersion, role, canRead, targetPackages, and inputParams). Pass includeComponents=true to also list reusable SkillV2 components.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            includeComponents: {
+              type: "boolean",
+              description: "If true, pass ?includeComponents=true to include reusable V2 components alongside skills.",
+            },
+          },
+        },
       },
       {
         name: "get_skill",
@@ -541,11 +616,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "delete_skill",
-        description: "Delete a skill by id on the device (POST /api/mcp/skills/delete with { skillId }).",
+        description:
+          "Delete a skill or component by id on the device (POST /api/mcp/skills/delete). Existing user assets move to a 7-day phone recycle bin (returns recoverable/recycleId/expiresAt). Official built-in or read-only protected assets return HTTP 403 protected_asset (delete on phone). Pass force=true to bypass component_in_use (HTTP 409) reference checks.",
         inputSchema: {
           type: "object",
           properties: {
-            skillId: { type: "string", description: "Skill id to delete." },
+            skillId: { type: "string", description: "Skill or component id to delete." },
+            force: {
+              type: "boolean",
+              description: "Optional. Pass true to delete a component still referenced by other skills (HTTP 409 component_in_use).",
+            },
           },
           required: ["skillId"],
         },
@@ -553,7 +633,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "run_skill",
         description:
-          "Start executing a skill on the device (POST /api/mcp/run, or POST /api/mcp/debug_run when debug=true on 3.0.0+). Optional args passes SkillV2 input parameters. Optional wait=true polls status until the skill stops or fails, then returns a log summary; failure/timeout attaches a screenshot.",
+          "Start executing a skill on the device (POST /api/mcp/run, or POST /api/mcp/debug_run when debug=true on 3.0.0+). Optional args passes SkillV2 input parameters. Optional idempotencyKey deduplicates retries (auto-generated per tool call when wait=true). Optional wait=true polls status (or completes immediately for fast skills) and returns a log summary scoped by executionId; failure/timeout attaches a screenshot.",
         inputSchema: {
           type: "object",
           properties: {
@@ -566,6 +646,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "boolean",
               description:
                 "If true on Kuaiyou Master 3.0.0+, run via POST /api/mcp/debug_run to collect a structured V2 step trace in get_execution_log (lastDebugReport). Default false.",
+            },
+            idempotencyKey: {
+              type: "string",
+              maxLength: 128,
+              description:
+                "Optional idempotency key passed to /api/mcp/run or /api/mcp/debug_run. When omitted and wait=true, a per-call cli_<uuid> key is generated automatically.",
             },
             wait: {
               type: "boolean",
@@ -605,11 +691,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "get_execution_log",
-        description: "Fetch recent execution logs for a skill (requires App /api/mcp/logs).",
+        description:
+          "Fetch recent execution logs and lastDebugReport for a skill (GET /api/mcp/logs). Pass optional executionId to isolate a specific run snapshot (skillId remains required for backward compatibility with older Apps that ignore executionId).",
         inputSchema: {
           type: "object",
           properties: {
             skillId: { type: "string" },
+            executionId: {
+              type: "string",
+              maxLength: 128,
+              description: "Optional executionId returned by run_skill / debug_run to fetch logs and debugReport for that exact run.",
+            },
             limit: {
               type: "integer",
               minimum: 1,
@@ -752,6 +844,76 @@ function validateRoi(raw: unknown, paramName = "roi"): [number, number, number, 
     );
   }
   return [left, top, right, bottom];
+}
+
+const PROMPT_SCOPES = new Set(["compact", "skill", "plan", "all"]);
+const OBSERVE_DEFAULT_MAX_WIDTH = 540;
+const OBSERVE_DEFAULT_QUALITY = 65;
+
+function validatePromptScope(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !PROMPT_SCOPES.has(raw)) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `Unsupported prompt scope: ${String(raw)}. Supported scopes: compact, skill, plan, all.`
+    );
+  }
+  return raw;
+}
+
+function validateScreenshotMaxWidth(raw: unknown, defaultValue?: number): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return defaultValue;
+  const n =
+    typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(n) || n < 240 || n > 2160) {
+    throw new McpError(ErrorCode.InvalidParams, "maxWidth must be an integer between 240 and 2160");
+  }
+  return n;
+}
+
+function validateScreenshotQuality(raw: unknown, defaultValue?: number): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return defaultValue;
+  const n =
+    typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(n) || n < 30 || n > 95) {
+    throw new McpError(ErrorCode.InvalidParams, "quality must be an integer between 30 and 95");
+  }
+  return n;
+}
+
+function buildScreenshotQuery(maxWidth?: number, quality?: number): string {
+  const q = new URLSearchParams();
+  if (maxWidth !== undefined) q.set("maxWidth", String(maxWidth));
+  if (quality !== undefined) q.set("quality", String(quality));
+  const encoded = q.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+function formatScreenshotHeaderSummary(headers: Record<string, string>): string | undefined {
+  const parts: string[] = [];
+  const sw = headers["x-screen-width"];
+  const sh = headers["x-screen-height"];
+  if (sw && sh) parts.push(`screen=${sw}x${sh}`);
+  const cw = headers["x-capture-width"];
+  const ch = headers["x-capture-height"];
+  if (cw && ch) parts.push(`capture=${cw}x${ch}`);
+  const orientation = headers["x-orientation"];
+  if (orientation) parts.push(`orientation=${orientation}`);
+  const pkg = headers["x-foreground-package"];
+  if (pkg) parts.push(`package=${pkg}`);
+  return parts.length > 0 ? `Screen metadata: ${parts.join(", ")}` : undefined;
+}
+
+function validateOptionalOpaqueKey(raw: unknown, paramName: string): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string") {
+    throw new McpError(ErrorCode.InvalidParams, `${paramName} must be a non-empty string`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new McpError(ErrorCode.InvalidParams, `${paramName} must be 1..128 characters`);
+  }
+  return trimmed;
 }
 
 function validateOptionalArgs(raw: unknown): Record<string, unknown> | undefined {
@@ -924,7 +1086,8 @@ async function captureFailureScreenshot(): Promise<FailureScreenshot | undefined
   try {
     await ensureDeviceReachable(baseUrl);
     await ensureDevicePaired(baseUrl);
-    const buffer = await httpGetBuffer(`${baseUrl}/api/mcp/screenshot`);
+    const query = buildScreenshotQuery(OBSERVE_DEFAULT_MAX_WIDTH, OBSERVE_DEFAULT_QUALITY);
+    const buffer = await httpGetBuffer(`${baseUrl}/api/mcp/screenshot${query}`);
     return { data: buffer.toString("base64"), mimeType: sniffImageMime(buffer) };
   } catch {
     return undefined;
@@ -1008,25 +1171,70 @@ async function runSkillDebugLoop(
   waitForConfirm: boolean,
   control: WaitControl,
   extraLogs = "",
-  opts?: { args?: Record<string, unknown>; debug?: boolean }
+  opts?: {
+    args?: Record<string, unknown>;
+    debug?: boolean;
+    idempotencyKey?: string;
+    remapNotice?: string;
+    pendingConfirm?: {
+      ticket?: string;
+      baselineRecentKeys?: ReadonlySet<string>;
+    };
+  }
 ) {
+  let activeSkillId = skillId;
   const runPath = opts?.debug ? "/api/mcp/debug_run" : "/api/mcp/run";
-  const runBody = opts?.args ? { skillId, args: opts.args } : { skillId };
+  const buildRunBody = () => {
+    const body: Record<string, unknown> = { skillId: activeSkillId };
+    if (opts?.args) body.args = opts.args;
+    if (opts?.idempotencyKey) body.idempotencyKey = opts.idempotencyKey;
+    return body;
+  };
+  const prefixNotice = (text: string) => (opts?.remapNotice ? `${opts.remapNotice}\n\n${text}` : text);
   const started = await startThenWaitForSkill({
     ...control,
-    start: () => deviceApiPost(runPath, runBody),
-    getStatus: () => deviceApiGet(`/api/mcp/status?skillId=${encodeURIComponent(skillId)}`),
-    getLog: (limit) => {
-      const q = new URLSearchParams({ skillId, limit: String(limit) });
+    start: () => deviceApiPost(runPath, buildRunBody()),
+    getStatus: () => deviceApiGet(`/api/mcp/status?skillId=${encodeURIComponent(activeSkillId)}`),
+    getLog: (limit, executionId) => {
+      const q = new URLSearchParams({ skillId: activeSkillId, limit: String(limit) });
+      if (executionId) q.set("executionId", executionId);
       return deviceApiGet(`/api/mcp/logs?${q.toString()}`);
     },
     getScreenshot: captureFailureScreenshot,
     timeoutMs,
     waitForConfirm,
+    pendingConfirm: opts?.pendingConfirm
+      ? {
+          assetId: activeSkillId,
+          ticket: opts.pendingConfirm.ticket,
+          baselineRecentKeys: opts.pendingConfirm.baselineRecentKeys,
+          getPending: () => deviceApiGet("/api/mcp/pending"),
+          onResolvedSkillId: (persistedSkillId) => {
+            if (persistedSkillId && persistedSkillId.trim()) {
+              activeSkillId = persistedSkillId.trim();
+            }
+          },
+        }
+      : undefined,
   });
   if (started.kind === "start-failed") {
+    if (started.pendingDecision === "REJECTED" || started.pendingDecision === "FAILED") {
+      const reasonText =
+        started.pendingDecision === "REJECTED"
+          ? `用户在手机端拒绝了技能 ${activeSkillId} 的导入确认（status=REJECTED），已立即中止等待。\nUser rejected the import confirmation for ${activeSkillId} on the phone.`
+          : `手机端确认导入技能 ${activeSkillId} 失败（status=FAILED），已立即中止等待。\nPhone confirmation failed for ${activeSkillId}.`;
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: prefixNotice(`${reasonText}\n\nLogs:\n${extraLogs}${started.start.logs}`),
+          },
+        ],
+        isError: true as const,
+      };
+    }
     if (started.cancelled) {
-      return cancelledResult(skillId, `${extraLogs}${started.start.logs}`);
+      return cancelledResult(activeSkillId, `${extraLogs}${started.start.logs}`);
     }
     if (started.start.disconnected) {
       return deviceDisconnectedFailure(`${extraLogs}${started.start.logs}`);
@@ -1036,9 +1244,10 @@ async function runSkillDebugLoop(
         content: [
           {
             type: "text" as const,
-            text:
-              `Timed out waiting for phone confirmation before starting ${skillId}.\n` +
-              `${PHONE_CONFIRM_NOTICE}\n\nLogs:\n${extraLogs}${started.start.logs}`,
+            text: prefixNotice(
+              `Timed out waiting for phone confirmation before starting ${activeSkillId}.\n` +
+                `${PHONE_CONFIRM_NOTICE}\n\nLogs:\n${extraLogs}${started.start.logs}`
+            ),
           },
         ],
         isError: true as const,
@@ -1053,14 +1262,19 @@ async function runSkillDebugLoop(
     return deviceDisconnectedFailure(`${extraLogs}${started.waited.logs}`);
   }
   if (started.waited.outcome === "cancelled") {
-    return cancelledResult(skillId, `${extraLogs}${started.startLogs}${started.waited.logs}`);
+    return cancelledResult(activeSkillId, `${extraLogs}${started.startLogs}${started.waited.logs}`);
   }
-  return skillDebugLoop(
-    skillId,
+  const loopRes = skillDebugLoop(
+    activeSkillId,
     started.waited,
     started.pendingConfirmWaited,
     `${extraLogs}${started.startLogs}`
   );
+  if (opts?.remapNotice) {
+    const textItem = loopRes.content.find((c): c is { type: "text"; text: string } => c.type === "text");
+    if (textItem) textItem.text = prefixNotice(textItem.text);
+  }
+  return loopRes;
 }
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -1090,7 +1304,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "get_kuaiyou_prompts": {
-      const res = await deviceApiGet("/api/mcp/prompts");
+      const rawScope = (request.params.arguments as { scope?: unknown } | undefined)?.scope;
+      const scope = validatePromptScope(rawScope);
+      const path = scope ? `/api/mcp/prompts?scope=${encodeURIComponent(scope)}` : "/api/mcp/prompts";
+      const res = await deviceApiGet(path);
       if (!res.ok) {
         if (!getDeviceBaseUrl()) return missingDeviceIp("get_kuaiyou_prompts", res.logs);
         if (res.status === 404) {
@@ -1168,8 +1385,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       }
       let logs = `POST ${baseUrl}/api/mcp/pair\n`;
       try {
-        await ensureDeviceReachable(baseUrl);
         clearDevicePairingSession();
+        await ensureDeviceReachable(baseUrl);
         const paired = await ensureDevicePaired(baseUrl);
         logs += paired.legacyNoPairRoute
           ? "paired=compat (HTTP 404 /pair)\n"
@@ -1289,7 +1506,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "push_reactive_skill": {
-      const { skillId, skillJson, run, debug, args, timeoutMs } = request.params.arguments as any;
+      const { skillId, skillJson, run, debug, args, idempotencyKey, timeoutMs } = request.params.arguments as any;
       if (!skillId || !skillJson) {
         throw new McpError(ErrorCode.InvalidParams, "skillId and skillJson are required");
       }
@@ -1302,6 +1519,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const runAfterPush = asBool(run) === true;
       const debugMode = asBool(debug) === true;
       const runArgs = validateOptionalArgs(args);
+      const explicitIdempotencyKey = validateOptionalOpaqueKey(idempotencyKey, "idempotencyKey");
       let waitTimeoutMs = 90_000;
       try {
         waitTimeoutMs = resolveWaitTimeoutMs(timeoutMs);
@@ -1367,10 +1585,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       if (!baseUrl) return missingDeviceIp("push_reactive_skill", logs);
 
       logs += `Attempting HTTP POST to ${baseUrl}/api/mcp/import...\n`;
+      let baselineRecentKeys: Set<string> | undefined;
+      let supportsPendingRoute = false;
       const deployed = await withDeviceLock(async () => {
         try {
           await ensureDeviceReachable(baseUrl);
           await ensureDevicePaired(baseUrl);
+          supportsPendingRoute = deviceHasCapability("pending", baseUrl);
+          if (runAfterPush && supportsPendingRoute) {
+            try {
+              const prePendingText = await httpGetText(`${baseUrl}/api/mcp/pending`);
+              const snap = parsePendingStatus(prePendingText);
+              if (snap) {
+                baselineRecentKeys = new Set(snap.recent.map(recentPendingItemKey));
+              }
+            } catch {
+              // Ignore baseline snapshot failures; pendingTicket or retryable /run still works.
+            }
+          }
           let response = await httpPostJson(`${baseUrl}/api/mcp/import`, processedJson);
           // Backward-compatible fallback for older App builds that still expect form posts.
           // Only 415: a 400 is the App rejecting this skill, and re-posting as a form
@@ -1413,39 +1645,106 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 
       if (!deployed.ok) return deployed.response;
 
-      const appliedImmediately = bodyIndicatesAppliedImmediately(deployed.body);
+      const deployInfo = parseDeployResponse(deployed.body, skillId);
+      const effectiveSkillId = deployInfo.effectiveSkillId;
+      const remapNotice = deployInfo.idRemapped
+        ? `⚠️ ID 已自动重映射：请求的 "${skillId}" 与受保护资产重名，设备分配的新生效 ID 为 "${effectiveSkillId}"。后续操作请使用 "${effectiveSkillId}"。` +
+          (deployInfo.notice ? `\nDevice notice: ${deployInfo.notice}` : "")
+        : undefined;
+
       if (!runAfterPush) {
-        const appliedHint = appliedImmediately
+        const appliedHint = deployInfo.appliedImmediately
           ? "\nDevice applied the update immediately (session hot-reload active; no confirmation prompt needed)."
           : "";
+        const ticketHint = deployInfo.pendingTicket
+          ? `\npendingTicket: ${deployInfo.pendingTicket} (you can query confirmation state via get_pending_confirm).`
+          : "";
+        const remapPrefix = remapNotice ? `${remapNotice}\n` : "";
         return {
           content: [
             {
               type: "text" as const,
-              text: `Successfully deployed skill ${skillId} via HTTP!${appliedHint}\n\nLogs:\n${logs}`,
+              text: `${remapPrefix}Successfully deployed skill ${effectiveSkillId} via HTTP!${appliedHint}${ticketHint}\n\nLogs:\n${logs}`,
             },
           ],
         };
       }
 
-      return runSkillDebugLoop(skillId, waitTimeoutMs, !appliedImmediately, waitControlFor(extra), logs, {
-        args: runArgs,
-        debug: debugMode,
-      });
+      const singleCallIdempotencyKey = explicitIdempotencyKey ?? `cli_${randomUUID()}`;
+      return runSkillDebugLoop(
+        effectiveSkillId,
+        waitTimeoutMs,
+        !deployInfo.appliedImmediately,
+        waitControlFor(extra),
+        logs,
+        {
+          args: runArgs,
+          debug: debugMode,
+          idempotencyKey: singleCallIdempotencyKey,
+          remapNotice,
+          pendingConfirm:
+            !deployInfo.appliedImmediately &&
+            supportsPendingRoute &&
+            (Boolean(deployInfo.pendingTicket) || baselineRecentKeys !== undefined)
+              ? {
+                  ticket: deployInfo.pendingTicket,
+                  baselineRecentKeys,
+                }
+              : undefined,
+        }
+      );
+    }
+
+    case "get_pending_confirm": {
+      const res = await deviceApiGet("/api/mcp/pending");
+      if (!res.ok) {
+        if (!getDeviceBaseUrl()) return missingDeviceIp("get_pending_confirm", res.logs);
+        if (res.disconnected) return deviceDisconnectedFailure(res.logs);
+        if (res.status === 404) {
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  "当前手机端版本不支持 /api/mcp/pending，请升级快游大师或在手机上直接确认。\n" +
+                  "GET /api/mcp/pending is not available on this App build. Please upgrade 快游大师 or ask the user directly.\n\n" +
+                  `Logs:\n${res.logs}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        return deviceGetFailure("get_pending_confirm", "read the pending confirmation queue", res);
+      }
+      return { content: [{ type: "text", text: res.text }] };
     }
 
     case "observe_screen": {
+      const rawArgs = (request.params.arguments as {
+        compact?: unknown;
+        maxWidth?: unknown;
+        quality?: unknown;
+      } | undefined) || {};
+      const compactArg = rawArgs.compact === undefined ? true : asBool(rawArgs.compact);
+      if (compactArg === undefined) {
+        throw new McpError(ErrorCode.InvalidParams, "compact must be a boolean when provided");
+      }
+      const maxWidth = validateScreenshotMaxWidth(rawArgs.maxWidth, OBSERVE_DEFAULT_MAX_WIDTH);
+      const quality = validateScreenshotQuality(rawArgs.quality, OBSERVE_DEFAULT_QUALITY);
+
       let logs = "";
       const baseUrl = getDeviceBaseUrl();
       if (!baseUrl) return missingDeviceIp("observe_screen", logs);
 
-      logs += `GET ${baseUrl}/api/mcp/ui_tree and /api/mcp/screenshot\n`;
+      const treePath = compactArg ? "/api/mcp/ui_tree?compact=true" : "/api/mcp/ui_tree";
+      const shotPath = `/api/mcp/screenshot${buildScreenshotQuery(maxWidth, quality)}`;
+      logs += `GET ${baseUrl}${treePath} and ${shotPath}\n`;
       try {
         await ensureDeviceReachable(baseUrl);
         await ensureDevicePaired(baseUrl);
         const [treeResult, shotResult] = await Promise.allSettled([
-          httpGetText(`${baseUrl}/api/mcp/ui_tree`),
-          httpGetBuffer(`${baseUrl}/api/mcp/screenshot`),
+          httpGetText(`${baseUrl}${treePath}`),
+          httpGetBuffer(`${baseUrl}${shotPath}`),
         ]);
 
         if (treeResult.status === "rejected") {
@@ -1504,16 +1803,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "get_ui_tree": {
+      const rawCompact = (request.params.arguments as { compact?: unknown } | undefined)?.compact;
+      const compactArg = rawCompact === undefined ? false : asBool(rawCompact);
+      if (compactArg === undefined) {
+        throw new McpError(ErrorCode.InvalidParams, "compact must be a boolean when provided");
+      }
       let logs = "";
       const baseUrl = getDeviceBaseUrl();
 
       if (!baseUrl) return missingDeviceIp("get_ui_tree", logs);
 
-      logs += `Attempting HTTP GET to ${baseUrl}/api/mcp/ui_tree...\n`;
+      const treePath = compactArg ? "/api/mcp/ui_tree?compact=true" : "/api/mcp/ui_tree";
+      logs += `Attempting HTTP GET to ${baseUrl}${treePath}...\n`;
       try {
         await ensureDeviceReachable(baseUrl);
         await ensureDevicePaired(baseUrl);
-        const jsonText = await httpGetText(`${baseUrl}/api/mcp/ui_tree`);
+        const jsonText = await httpGetText(`${baseUrl}${treePath}`);
         try {
           const parsedJson = JSON.parse(jsonText);
           const enhancedJson = enhanceUiNodes(parsedJson);
@@ -1539,26 +1844,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "capture_screenshot": {
+      const rawArgs = (request.params.arguments as { maxWidth?: unknown; quality?: unknown } | undefined) || {};
+      const maxWidth = validateScreenshotMaxWidth(rawArgs.maxWidth);
+      const quality = validateScreenshotQuality(rawArgs.quality);
       let logs = "";
       const baseUrl = getDeviceBaseUrl();
 
       if (!baseUrl) return missingDeviceIp("capture_screenshot", logs);
 
-      logs += `Attempting HTTP GET to ${baseUrl}/api/mcp/screenshot...\n`;
+      const shotPath = `/api/mcp/screenshot${buildScreenshotQuery(maxWidth, quality)}`;
+      logs += `Attempting HTTP GET to ${baseUrl}${shotPath}...\n`;
       try {
         await ensureDeviceReachable(baseUrl);
         await ensureDevicePaired(baseUrl);
-        const buffer = await httpGetBuffer(`${baseUrl}/api/mcp/screenshot`);
+        const { buffer, headers } = await httpGetBufferWithHeaders(`${baseUrl}${shotPath}`);
         const base64 = buffer.toString("base64");
-        return {
-          content: [
-            {
-              type: "image",
-              data: base64,
-              mimeType: sniffImageMime(buffer),
-            },
-          ],
-        };
+        const metaSummary = formatScreenshotHeaderSummary(headers);
+        const content: Array<
+          { type: "image"; data: string; mimeType: string } | { type: "text"; text: string }
+        > = [
+          {
+            type: "image",
+            data: base64,
+            mimeType: sniffImageMime(buffer),
+          },
+        ];
+        if (metaSummary) {
+          content.push({ type: "text", text: metaSummary });
+        }
+        return { content };
       } catch (e: any) {
         logs += `HTTP fetch failed: ${e.message}\n`;
         if (e instanceof DeviceDisconnectedError || isDeviceUnreachable(e)) {
@@ -1695,7 +2009,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "list_skills": {
-      const res = await deviceApiGet("/api/mcp/skills");
+      const rawInclude = (request.params.arguments as { includeComponents?: unknown } | undefined)?.includeComponents;
+      const includeComponents = rawInclude === undefined ? false : asBool(rawInclude);
+      if (includeComponents === undefined) {
+        throw new McpError(ErrorCode.InvalidParams, "includeComponents must be a boolean when provided");
+      }
+      const listPath = includeComponents ? "/api/mcp/skills?includeComponents=true" : "/api/mcp/skills";
+      const res = await deviceApiGet(listPath);
       if (!res.ok) {
         return deviceGetFailure("list_skills", "list the skills on the device", res);
       }
@@ -1724,25 +2044,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "delete_skill": {
-      const { skillId } = request.params.arguments as any;
+      const { skillId, force } = request.params.arguments as any;
       if (!skillId || !SKILL_ID_PATTERN.test(skillId)) {
         throw new McpError(ErrorCode.InvalidParams, "valid skillId is required");
       }
-      const res = await deviceApiPost("/api/mcp/skills/delete", { skillId });
+      const forceBool = force === undefined ? undefined : asBool(force);
+      if (force !== undefined && forceBool === undefined) {
+        throw new McpError(ErrorCode.InvalidParams, "force must be a boolean when provided");
+      }
+      const payload = forceBool !== undefined ? { skillId, force: forceBool } : { skillId };
+      const res = await deviceApiPost("/api/mcp/skills/delete", payload);
       if (!res.ok) {
         return devicePostFailure("delete_skill", "delete the skill", res);
       }
-      return { content: [{ type: "text", text: res.body || `Deleted ${skillId}` }] };
+      let responseText = res.body || `Deleted ${skillId}`;
+      try {
+        const parsed = res.body ? (JSON.parse(res.body) as Record<string, unknown>) : null;
+        if (parsed && parsed.recoverable === true) {
+          const rid = typeof parsed.recycleId === "string" ? parsed.recycleId : "";
+          const exp =
+            typeof parsed.expiresAt === "number" && Number.isFinite(parsed.expiresAt)
+              ? `, expiresAt=${new Date(parsed.expiresAt).toISOString()}`
+              : "";
+          responseText += `\n\n提示：该资产已软删除并进入手机端 MCP 7 天回收站（recycleId=${rid}${exp}），可在手机端一键还原。`;
+        }
+      } catch {
+        // Keep raw body as-is when non-JSON
+      }
+      return { content: [{ type: "text", text: responseText }] };
     }
 
     case "run_skill": {
-      const { skillId, args, debug, wait, timeoutMs } = request.params.arguments as any;
+      const { skillId, args, debug, idempotencyKey, wait, timeoutMs } = request.params.arguments as any;
       if (!skillId || !SKILL_ID_PATTERN.test(skillId)) {
         throw new McpError(ErrorCode.InvalidParams, "valid skillId is required");
       }
       const runArgs = validateOptionalArgs(args);
       const debugMode = asBool(debug) === true;
       const waitEnabled = asBool(wait) === true;
+      const explicitIdempotencyKey = validateOptionalOpaqueKey(idempotencyKey, "idempotencyKey");
       let waitTimeoutMs = 90_000;
       try {
         waitTimeoutMs = resolveWaitTimeoutMs(timeoutMs);
@@ -1754,16 +2094,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       }
       if (!waitEnabled) {
         const runPath = debugMode ? "/api/mcp/debug_run" : "/api/mcp/run";
-        const runBody = runArgs ? { skillId, args: runArgs } : { skillId };
+        const runBody: Record<string, unknown> = { skillId };
+        if (runArgs) runBody.args = runArgs;
+        if (explicitIdempotencyKey) runBody.idempotencyKey = explicitIdempotencyKey;
         const res = await deviceApiPost(runPath, runBody);
         if (!res.ok) {
           return devicePostFailure("run_skill", "start the skill", res);
         }
         return { content: [{ type: "text", text: res.body || `Started ${skillId}` }] };
       }
+      const singleCallIdempotencyKey = explicitIdempotencyKey ?? `cli_${randomUUID()}`;
       return runSkillDebugLoop(skillId, waitTimeoutMs, false, waitControlFor(extra), "", {
         args: runArgs,
         debug: debugMode,
+        idempotencyKey: singleCallIdempotencyKey,
       });
     }
 
@@ -1792,15 +2136,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
 
     case "get_execution_log": {
-      const { skillId, limit } = request.params.arguments as any;
+      const { skillId, executionId, limit } = request.params.arguments as any;
       if (!skillId || !SKILL_ID_PATTERN.test(skillId)) {
         throw new McpError(ErrorCode.InvalidParams, "valid skillId is required");
       }
+      const cleanExecutionId = validateOptionalOpaqueKey(executionId, "executionId");
       const normalizedLimit = limit ?? 100;
       if (!Number.isInteger(normalizedLimit) || normalizedLimit < 1 || normalizedLimit > 1000) {
         throw new McpError(ErrorCode.InvalidParams, "limit must be an integer between 1 and 1000");
       }
       const q = new URLSearchParams({ skillId, limit: String(normalizedLimit) });
+      if (cleanExecutionId) q.set("executionId", cleanExecutionId);
       const res = await deviceApiGet(`/api/mcp/logs?${q.toString()}`);
       if (!res.ok) {
         return deviceGetFailure("get_execution_log", "read the execution log", res);
