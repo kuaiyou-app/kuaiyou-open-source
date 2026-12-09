@@ -219,16 +219,64 @@ const HEALTH_PATH = "/api/mcp/health";
 const HEALTH_TTL_MS = 3000;
 const HEALTH_RETRIES = 1;
 const HEALTH_RETRY_DELAY_MS = 250;
+
+export type DeviceHealthSnapshot = {
+  protocolVersion?: string;
+  capabilities: ReadonlySet<string>;
+  bindMode?: string;
+  lanReachable?: boolean;
+  transport?: string;
+  recommendedTransport?: string;
+};
+
 let lastHealthOkAt = 0;
 let lastHealthBaseUrl: string | undefined;
+let lastHealthSnapshot: DeviceHealthSnapshot | undefined;
 
 function normalizedBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
 }
 
+function parseHealthSnapshot(status: number, body: string): DeviceHealthSnapshot | undefined {
+  if (status < 200 || status >= 300 || !body.trim().startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const caps = new Set<string>();
+    if (Array.isArray(parsed.capabilities)) {
+      for (const item of parsed.capabilities) {
+        if (typeof item === "string" && item.trim()) caps.add(item.trim());
+      }
+    }
+    return {
+      protocolVersion: typeof parsed.protocolVersion === "string" ? parsed.protocolVersion : undefined,
+      capabilities: caps,
+      bindMode: typeof parsed.bindMode === "string" ? parsed.bindMode : undefined,
+      lanReachable: typeof parsed.lanReachable === "boolean" ? parsed.lanReachable : undefined,
+      transport: typeof parsed.transport === "string" ? parsed.transport : undefined,
+      recommendedTransport:
+        typeof parsed.recommendedTransport === "string" ? parsed.recommendedTransport : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function getCachedDeviceHealth(baseUrl?: string): DeviceHealthSnapshot | undefined {
+  if (!lastHealthSnapshot) return undefined;
+  if (baseUrl && lastHealthBaseUrl !== normalizedBaseUrl(baseUrl)) return undefined;
+  return lastHealthSnapshot;
+}
+
+export function deviceHasCapability(capability: string, baseUrl?: string): boolean {
+  const snap = getCachedDeviceHealth(baseUrl);
+  return snap ? snap.capabilities.has(capability) : false;
+}
+
 function forgetDeviceHealth(): void {
   lastHealthOkAt = 0;
   lastHealthBaseUrl = undefined;
+  lastHealthSnapshot = undefined;
 }
 
 export function clearDevicePairingSession(): void {
@@ -309,19 +357,33 @@ export async function httpGetText(
   });
 }
 
-export async function httpGetBuffer(
+export async function httpGetBufferWithHeaders(
   url: string,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   maxBytes = DEFAULT_IMAGE_RESPONSE_LIMIT_BYTES
-): Promise<Buffer> {
+): Promise<{ buffer: Buffer; headers: Record<string, string> }> {
   return withAbort(timeoutMs, async (signal) => {
     const res = await fetch(url, { signal, headers: authHeaders() });
     if (!res.ok) {
       const errorBody = await readBodyTextOrEmpty(res, 64 * 1024);
       throw new HttpStatusError(res.status, res.statusText, errorBody);
     }
-    return readBodyLimited(res, maxBytes);
+    const headers: Record<string, string> = {};
+    res.headers.forEach((value, key) => {
+      headers[key.toLowerCase()] = value;
+    });
+    const buffer = await readBodyLimited(res, maxBytes);
+    return { buffer, headers };
   });
+}
+
+export async function httpGetBuffer(
+  url: string,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  maxBytes = DEFAULT_IMAGE_RESPONSE_LIMIT_BYTES
+): Promise<Buffer> {
+  const { buffer } = await httpGetBufferWithHeaders(url, timeoutMs, maxBytes);
+  return buffer;
 }
 
 export async function httpPostForm(
@@ -449,9 +511,10 @@ export async function ensureDeviceReachable(
   for (let attempt = 0; attempt <= HEALTH_RETRIES; attempt++) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_DELAY_MS));
     try {
-      await httpGetNoAuth(url, timeoutMs, 64 * 1024);
+      const res = await httpGetNoAuth(url, timeoutMs, 64 * 1024);
       lastHealthBaseUrl = endpoint;
       lastHealthOkAt = Date.now();
+      lastHealthSnapshot = parseHealthSnapshot(res.status, res.body);
       return;
     } catch (error) {
       if (!isDeviceUnreachable(error)) throw error;

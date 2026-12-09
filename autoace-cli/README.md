@@ -49,8 +49,8 @@ CLI **不内置**技能或学习计划 Schema。
 
 - 技能：`get_kuaiyou_schema` → `GET /api/mcp/schema`（默认 V1；快游大师 3.0.0+ 传 `version: 2` 请求 `/api/mcp/schema?version=2` 获取 SkillV2 嵌套积木契约）；`validate_kuaiyou_skill` / `push_reactive_skill` 自动识别 V1 / V2 / 紧凑 V2 DSL，运行时拉取对应契约并联动设备校验。
 - 紧凑 V2 DSL 与视觉探针（3.0.0+）：`hydrate_kuaiyou_skill`（`POST /api/mcp/hydrate`）、`get_skill(format: "compact")`（`GET /api/mcp/skills/{id}?format=compact`）、`ocr_screen`（`/api/mcp/ocr_screen`）、`color_probe`（`/api/mcp/color_probe`）、`probe_selector`（`/api/mcp/probe_selector`）。
-- 调试传参与热更新（3.0.0+）：`run_skill` 与 `push_reactive_skill` 支持 `args`（SkillV2 输入变量覆写）与 `debug: true`（走 `POST /api/mcp/debug_run` 记录结构化 `lastDebugReport`）；若手机本次会话已开启已确认技能热更新，设备返回 `pendingConfirm: false, applied: true` 时 CLI 不再重复等待确认框（首次导入仍必须手机确认）。
-- 生成规则：`get_kuaiyou_prompts` → `GET /api/mcp/prompts`（设备权威；勿缓存/写入仓库；404 请升级 App，禁止用仓内 markdown 兜底）。
+- 调试传参、幂等与待确认闭环（3.0.0+ / CLI 1.2.0+）：`observe_screen` 默认走紧凑树（`compact: true`）与缩图（`maxWidth: 540, quality: 65`）省 ~70% token；`get_pending_confirm` 可只读查询待确认队列与最近终态；`push_reactive_skill(run: true)` 撞受保护 ID 时自动按生效 `skillId` 执行、遇手机拒绝（`REJECTED`/`FAILED`）立即中止等待；`run_skill` 与 `push_reactive_skill` 支持 `args`、`debug: true` 与 `idempotencyKey`（`wait/run` 自动生成单次幂等键防重试双跑）；`get_execution_log` 支持可选 `executionId`；`list_skills(includeComponents: true)` 可见可复用组件；`delete_skill(force: true)` 软删进入 7 天回收站（官方/只读受保护资产返 `403 protected_asset`）。
+- 生成规则：`get_kuaiyou_prompts` → `GET /api/mcp/prompts`（推荐写技能时传 `scope: "compact"` 省 ~70% token；设备权威；勿缓存/写入仓库；404 请升级 App，禁止用仓内 markdown 兜底）。
 - 领域教练计划：`plans_schema` → `GET /api/mcp/plans/schema`；`plans_validate` / `plans_deploy` 运行时拉取该端点。**禁止**把 `learning-plan.schema.json` 镜像进本仓当权威。
 
 客户端是唯一契约源；未连接设备时不能执行完整契约校验。若设备返回 `404`（旧版 App 未暴露新路由）或 `426`（技能依赖更高版本 App，如 `needs_upgrade`），工具会明确提示升级手机端快游大师。

@@ -61,11 +61,11 @@ export type FailureScreenshot = { data: string; mimeType: string };
 
 const RUNNING_BOOL_KEYS = ["running", "isRunning", "executing", "isExecuting", "started", "active"];
 const SUCCESS_BOOL_KEYS = ["success", "lastSuccess", "succeeded"];
-const ERROR_STRING_KEYS = ["error", "errorMessage", "reason", "failureReason", "message"];
-const STATE_KEYS = ["state", "phase", "executionState", "runState"];
+const ERROR_STRING_KEYS = ["error", "errorMessage", "executionMessage", "reason", "failureReason", "message"];
+const STATE_KEYS = ["state", "phase", "executionState", "executionStatus", "runState"];
 const NESTED_KEYS = ["data", "result", "execution", "lastExecution", "lastResult"];
 
-const FAIL_STATE = /^(failed|fail|error|crashed|aborted|cancelled|canceled)$/i;
+const FAIL_STATE = /^(failed|fail|error|crashed|aborted|cancelled|canceled|rejected)$/i;
 const SUCCESS_STATE = /^(completed|complete|done|success|succeeded|finished|terminated)$/i;
 const RUNNING_STATE = /^(running|executing|active|started|in_progress|in-progress)$/i;
 const IDLE_STATE = /^(idle|stopped|none|ready)$/i;
@@ -104,14 +104,24 @@ function readString(record: Record<string, unknown>, keys: string[]): string | u
   return undefined;
 }
 
-function unwrapRecords(value: unknown): Record<string, unknown>[] {
+function unwrapRecords(value: unknown, expectedExecutionId?: string): Record<string, unknown>[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
   const record = value as Record<string, unknown>;
   const out = [record];
+  const expectedExec = expectedExecutionId?.trim();
   for (const key of NESTED_KEYS) {
     const nested = record[key];
     if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-      out.push(nested as Record<string, unknown>);
+      const nestedRec = nested as Record<string, unknown>;
+      // GATE-02: when polling for a known executionId, ignore stale lastExecution/lastResult
+      // objects belonging to a different execution so we treat /status as idle instead of misclassifying.
+      if (expectedExec && (key === "lastExecution" || key === "lastResult")) {
+        const nestedExecId = typeof nestedRec.executionId === "string" ? nestedRec.executionId.trim() : "";
+        if (key === "lastExecution" ? nestedExecId !== expectedExec : nestedExecId !== "" && nestedExecId !== expectedExec) {
+          continue;
+        }
+      }
+      out.push(nestedRec);
     }
   }
   return out;
@@ -126,7 +136,7 @@ function classifyState(state: string | undefined): SkillPhase | undefined {
   return undefined;
 }
 
-export function parseSkillStatus(text: string): ParsedSkillStatus {
+export function parseSkillStatus(text: string, expectedExecutionId?: string): ParsedSkillStatus {
   let raw: unknown = text;
   try {
     raw = JSON.parse(text);
@@ -141,12 +151,13 @@ export function parseSkillStatus(text: string): ParsedSkillStatus {
     return { phase: "unknown", raw };
   }
 
-  const records = unwrapRecords(raw);
+  const records = unwrapRecords(raw, expectedExecutionId);
   if (records.length === 0) return { phase: "unknown", raw };
 
   let running: boolean | undefined;
   let success: boolean | undefined;
   let pendingConfirm: boolean | undefined;
+  let completedImmediately: boolean | undefined;
   let state: string | undefined;
   let reason: string | undefined;
 
@@ -154,6 +165,7 @@ export function parseSkillStatus(text: string): ParsedSkillStatus {
     if (running === undefined) running = readBool(record, RUNNING_BOOL_KEYS);
     if (success === undefined) success = readBool(record, SUCCESS_BOOL_KEYS);
     if (pendingConfirm === undefined) pendingConfirm = readBool(record, ["pendingConfirm"]);
+    if (completedImmediately === undefined) completedImmediately = readBool(record, ["completedImmediately"]);
     if (state === undefined) state = readString(record, STATE_KEYS);
     if (reason === undefined) reason = readString(record, ERROR_STRING_KEYS);
     // Envelope `status: "ok"` is not an execution state; only treat it as
@@ -171,7 +183,7 @@ export function parseSkillStatus(text: string): ParsedSkillStatus {
   if (fromState === "failed" || success === false) {
     return { phase: "failed", reason, pendingConfirm, raw };
   }
-  if (fromState === "succeeded" || success === true) {
+  if (fromState === "succeeded" || success === true || completedImmediately === true) {
     return { phase: "succeeded", reason, pendingConfirm, raw };
   }
   if (fromState === "running" || running === true) {
@@ -181,6 +193,206 @@ export function parseSkillStatus(text: string): ParsedSkillStatus {
     return { phase: "idle", reason, pendingConfirm, raw };
   }
   return { phase: "unknown", reason, pendingConfirm, raw };
+}
+
+export function extractExecutionId(body: string): string | undefined {
+  if (!body || !body.trim().startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const raw = parsed.executionId;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export type ParsedDeployResponse = {
+  effectiveSkillId: string;
+  requestedSkillId: string;
+  idRemapped: boolean;
+  pendingConfirm: boolean;
+  appliedImmediately: boolean;
+  pendingTicket?: string;
+  notice?: string;
+};
+
+/**
+ * Parse POST /api/mcp/import (or /api/mcp/skills) response body.
+ * CLI-REV-02: effectiveSkillId follows `resp.skillId ?? resp.assignedSkillId ?? req.skillId`.
+ */
+export function parseDeployResponse(body: string, requestedSkillId: string): ParsedDeployResponse {
+  const fallback: ParsedDeployResponse = {
+    effectiveSkillId: requestedSkillId,
+    requestedSkillId,
+    idRemapped: false,
+    pendingConfirm: true,
+    appliedImmediately: false,
+  };
+  if (!body || !body.trim().startsWith("{")) return fallback;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+    const respSkillId = typeof parsed.skillId === "string" && parsed.skillId.trim() ? parsed.skillId.trim() : undefined;
+    const assignedSkillId =
+      typeof parsed.assignedSkillId === "string" && parsed.assignedSkillId.trim()
+        ? parsed.assignedSkillId.trim()
+        : undefined;
+    const effectiveSkillId = respSkillId ?? assignedSkillId ?? requestedSkillId;
+    const appliedImmediately = parsed.applied === true && parsed.pendingConfirm === false;
+    const pendingConfirm = parsed.pendingConfirm === true || !appliedImmediately;
+    const idRemapped = parsed.idRemapped === true || effectiveSkillId !== requestedSkillId;
+    const pendingTicket =
+      typeof parsed.pendingTicket === "string" && parsed.pendingTicket.trim()
+        ? parsed.pendingTicket.trim()
+        : undefined;
+    const notice = typeof parsed.notice === "string" && parsed.notice.trim() ? parsed.notice.trim() : undefined;
+    return {
+      effectiveSkillId,
+      requestedSkillId,
+      idRemapped,
+      pendingConfirm,
+      appliedImmediately,
+      pendingTicket,
+      notice,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export type PendingQueueHead = {
+  ticket?: string;
+  kind?: string;
+  assetId?: string;
+  name?: string;
+  wouldOverwrite?: boolean;
+  securityWarningReason?: string | null;
+};
+
+export type PendingRecentItem = {
+  ticket?: string;
+  kind?: string;
+  assetId?: string;
+  name?: string;
+  status: string;
+  persistedSkillId?: string;
+  updatedAt?: number;
+};
+
+export type PendingStatusSnapshot = {
+  queueLength: number;
+  pending: PendingQueueHead | null;
+  recent: PendingRecentItem[];
+};
+
+export function recentPendingItemKey(item: PendingRecentItem): string {
+  return `${item.ticket ?? ""}|${item.assetId ?? ""}|${item.status}|${item.updatedAt ?? ""}|${item.persistedSkillId ?? ""}`;
+}
+
+/** Safely parse GET /api/mcp/pending response JSON; returns null on non-JSON (e.g. plain-text 404). */
+export function parsePendingStatus(text: string): PendingStatusSnapshot | null {
+  if (!text || !text.trim().startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const queueLength =
+      typeof parsed.queueLength === "number" && Number.isFinite(parsed.queueLength) ? parsed.queueLength : 0;
+    let pending: PendingQueueHead | null = null;
+    if (parsed.pending && typeof parsed.pending === "object" && !Array.isArray(parsed.pending)) {
+      const p = parsed.pending as Record<string, unknown>;
+      pending = {
+        ticket: typeof p.ticket === "string" && p.ticket.trim() ? p.ticket.trim() : undefined,
+        kind: typeof p.kind === "string" ? p.kind : undefined,
+        assetId: typeof p.assetId === "string" ? p.assetId : undefined,
+        name: typeof p.name === "string" ? p.name : undefined,
+        wouldOverwrite: typeof p.wouldOverwrite === "boolean" ? p.wouldOverwrite : undefined,
+        securityWarningReason:
+          typeof p.securityWarningReason === "string"
+            ? p.securityWarningReason
+            : p.securityWarningReason === null
+              ? null
+              : undefined,
+      };
+    }
+    const recent: PendingRecentItem[] = [];
+    if (Array.isArray(parsed.recent)) {
+      for (const rawItem of parsed.recent) {
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+        const r = rawItem as Record<string, unknown>;
+        const rawStatus = typeof r.status === "string" ? r.status.trim().toUpperCase() : "";
+        if (!rawStatus) continue;
+        const persisted =
+          typeof r.persistedSkillId === "string" && r.persistedSkillId.trim()
+            ? r.persistedSkillId.trim()
+            : typeof r.finalPersistedId === "string" && r.finalPersistedId.trim()
+              ? r.finalPersistedId.trim()
+              : undefined;
+        recent.push({
+          ticket: typeof r.ticket === "string" && r.ticket.trim() ? r.ticket.trim() : undefined,
+          kind: typeof r.kind === "string" ? r.kind : undefined,
+          assetId: typeof r.assetId === "string" ? r.assetId : undefined,
+          name: typeof r.name === "string" ? r.name : undefined,
+          status: rawStatus,
+          persistedSkillId: persisted,
+          updatedAt: typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : undefined,
+        });
+      }
+    }
+    return { queueLength, pending, recent };
+  } catch {
+    return null;
+  }
+}
+
+export type PendingMatchResult =
+  | { state: "PENDING"; summary: string }
+  | { state: "CONFIRMED"; persistedSkillId: string; item: PendingRecentItem }
+  | { state: "REJECTED" | "FAILED"; item: PendingRecentItem };
+
+/**
+ * Match a pushed asset against a GET /api/mcp/pending snapshot.
+ * - With `pendingTicket` (App JR-04): exact match by `ticket` (immune to same-ID history).
+ * - Without `pendingTicket`: diff `recent[]` against `baselineRecentKeys` captured pre-push.
+ */
+export function matchPendingSnapshot(
+  snapshot: PendingStatusSnapshot,
+  targetAssetId: string,
+  pendingTicket?: string,
+  baselineRecentKeys?: ReadonlySet<string>
+): PendingMatchResult {
+  let matched: PendingRecentItem | undefined;
+  if (pendingTicket) {
+    matched = snapshot.recent.find((item) => item.ticket === pendingTicket);
+  } else if (baselineRecentKeys !== undefined) {
+    matched = snapshot.recent.find(
+      (item) => item.assetId === targetAssetId && !baselineRecentKeys.has(recentPendingItemKey(item))
+    );
+  }
+  if (matched) {
+    if (matched.status === "CONFIRMED") {
+      return {
+        state: "CONFIRMED",
+        persistedSkillId: matched.persistedSkillId || targetAssetId,
+        item: matched,
+      };
+    }
+    if (matched.status === "REJECTED" || matched.status === "FAILED") {
+      return {
+        state: matched.status,
+        item: matched,
+      };
+    }
+  }
+
+  const head = snapshot.pending;
+  const parts = [`queue=${snapshot.queueLength}`];
+  if (head?.assetId) parts.push(`head=${head.assetId}`);
+  if (head?.securityWarningReason) parts.push(`warning=${head.securityWarningReason}`);
+  return {
+    state: "PENDING",
+    summary: `waiting for phone confirmation (${parts.join(", ")})`,
+  };
 }
 
 export function bodyIndicatesPendingConfirm(body: string): boolean {
@@ -286,13 +498,14 @@ function defaultSleep(ms: number): Promise<void> {
 
 export async function waitForSkillTerminal(opts: {
   getStatus: () => Promise<DeviceGetResult>;
-  getLog: (limit: number) => Promise<DeviceGetResult>;
+  getLog: (limit: number, executionId?: string) => Promise<DeviceGetResult>;
   getScreenshot?: () => Promise<FailureScreenshot | undefined>;
   timeoutMs: number;
   pollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   initialStatusText?: string;
+  executionId?: string;
 } & WaitControl): Promise<DebugWaitResult> {
   const pollIntervalMs = opts.pollIntervalMs ?? DEBUG_POLL_INTERVAL_MS;
   const sleep = opts.sleep ?? defaultSleep;
@@ -304,13 +517,40 @@ export async function waitForSkillTerminal(opts: {
   let lastStatusText = opts.initialStatusText ?? "";
   let lastPhase: SkillPhase = "unknown";
   let logs = "";
+  const effectiveExecutionId =
+    opts.executionId ?? (opts.initialStatusText ? extractExecutionId(opts.initialStatusText) : undefined);
+
+  const extractTerminalOutcomeFromLog = (logText: string): "succeeded" | "failed" | undefined => {
+    if (!effectiveExecutionId || !logText.trim().startsWith("{")) return undefined;
+    try {
+      const parsed = JSON.parse(logText) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+      // GATE-01: strictly require exact executionId match in /logs response before upgrading stopped.
+      const respExecId = typeof parsed.executionId === "string" ? parsed.executionId.trim() : "";
+      if (respExecId !== effectiveExecutionId) {
+        return undefined;
+      }
+      const statusStr = typeof parsed.executionStatus === "string" ? parsed.executionStatus.trim() : undefined;
+      const phase = classifyState(statusStr);
+      return phase === "succeeded" || phase === "failed" ? phase : undefined;
+    } catch {
+      return undefined;
+    }
+  };
 
   const finish = async (outcome: DebugOutcome, extraLogs = "") => {
     const elapsedMs = Math.max(0, now() - startedAt);
+    let finalOutcome: DebugOutcome = outcome;
     let logSummary = "(log unavailable)";
-    const logRes = await opts.getLog(DEBUG_LOG_LIMIT);
+    const logRes = await opts.getLog(DEBUG_LOG_LIMIT, effectiveExecutionId);
     if (logRes.ok) {
       logSummary = summarizeExecutionLog(logRes.text);
+      if (finalOutcome === "stopped") {
+        const logTerminal = extractTerminalOutcomeFromLog(logRes.text);
+        if (logTerminal) {
+          finalOutcome = logTerminal;
+        }
+      }
     } else if (logRes.disconnected) {
       return {
         outcome: "disconnected" as const,
@@ -327,7 +567,7 @@ export async function waitForSkillTerminal(opts: {
 
     let screenshot: FailureScreenshot | undefined;
     let screenshotNote: string | undefined;
-    if (outcome === "failed" || outcome === "timeout") {
+    if (finalOutcome === "failed" || finalOutcome === "timeout") {
       if (opts.getScreenshot) {
         screenshot = await opts.getScreenshot();
         if (!screenshot) {
@@ -337,7 +577,7 @@ export async function waitForSkillTerminal(opts: {
     }
 
     return {
-      outcome,
+      outcome: finalOutcome,
       statusText: lastStatusText,
       logSummary,
       screenshot,
@@ -386,7 +626,7 @@ export async function waitForSkillTerminal(opts: {
     }
 
     lastStatusText = statusRes.text;
-    const parsed = parseSkillStatus(statusRes.text);
+    const parsed = parseSkillStatus(statusRes.text, effectiveExecutionId);
     lastPhase = parsed.phase;
     if (parsed.phase === "running") seenRunning = true;
     if (parsed.phase === "failed") return finish("failed");
@@ -403,16 +643,29 @@ export async function waitForSkillTerminal(opts: {
 export async function startThenWaitForSkill(opts: {
   start: () => Promise<DevicePostResult>;
   getStatus: () => Promise<DeviceGetResult>;
-  getLog: (limit: number) => Promise<DeviceGetResult>;
+  getLog: (limit: number, executionId?: string) => Promise<DeviceGetResult>;
   getScreenshot?: () => Promise<FailureScreenshot | undefined>;
   timeoutMs: number;
   pollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   waitForConfirm?: boolean;
+  pendingConfirm?: {
+    assetId: string;
+    ticket?: string;
+    baselineRecentKeys?: ReadonlySet<string>;
+    getPending: () => Promise<DeviceGetResult>;
+    onResolvedSkillId?: (persistedSkillId: string) => void;
+  };
 } & WaitControl): Promise<
   | { kind: "waited"; waited: Awaited<ReturnType<typeof waitForSkillTerminal>>; pendingConfirmWaited: boolean; startLogs: string }
-  | { kind: "start-failed"; start: DevicePostResult; pendingConfirmWaited: boolean; cancelled?: boolean }
+  | {
+      kind: "start-failed";
+      start: DevicePostResult;
+      pendingConfirmWaited: boolean;
+      cancelled?: boolean;
+      pendingDecision?: "REJECTED" | "FAILED";
+    }
 > {
   const pollIntervalMs = opts.pollIntervalMs ?? DEBUG_POLL_INTERVAL_MS;
   const sleep = opts.sleep ?? defaultSleep;
@@ -424,6 +677,79 @@ export async function startThenWaitForSkill(opts: {
 
   const startedAt = now();
   let lastProgressAt = Number.NEGATIVE_INFINITY;
+
+  // Phase 1 (optional, when device advertises `pending` capability): poll GET /api/mcp/pending
+  // so REJECTED/FAILED exits immediately instead of waiting out the full timeout,
+  // and CONFIRMED hands off to the retryable /run loop below to absorb disk flush latency.
+  if (opts.waitForConfirm && opts.pendingConfirm) {
+    const pc = opts.pendingConfirm;
+    while (now() < deadline) {
+      if (opts.signal?.aborted) {
+        return {
+          kind: "start-failed",
+          start: {
+            ok: false,
+            status: 0,
+            body: "",
+            logs: startLogs + "Request cancelled by the client while waiting for phone confirmation.\n",
+          },
+          pendingConfirmWaited: true,
+          cancelled: true,
+        };
+      }
+      const pRes = await pc.getPending();
+      if (!pRes.ok) {
+        if (pRes.disconnected) {
+          return {
+            kind: "start-failed",
+            start: { ok: false, status: 0, body: "", logs: startLogs + (pRes.logs || ""), disconnected: true },
+            pendingConfirmWaited: true,
+          };
+        }
+        if (pRes.status === 404) {
+          // Legacy App without /api/mcp/pending: fall back cleanly to retryable /run loop.
+          startLogs += "GET /api/mcp/pending returned 404; falling back to retryable /run polling.\n";
+          break;
+        }
+        startLogs += pRes.logs || "";
+        await sleep(pollIntervalMs);
+        continue;
+      }
+      const snapshot = parsePendingStatus(pRes.text);
+      if (!snapshot) {
+        startLogs += "GET /api/mcp/pending returned non-JSON; falling back to retryable /run polling.\n";
+        break;
+      }
+      const matched = matchPendingSnapshot(snapshot, pc.assetId, pc.ticket, pc.baselineRecentKeys);
+      if (matched.state === "REJECTED" || matched.state === "FAILED") {
+        const verb = matched.state === "REJECTED" ? "rejected by user" : "failed during confirmation";
+        startLogs += `Phone confirmation ${matched.state} (${verb}) for ${pc.assetId}.\n`;
+        return {
+          kind: "start-failed",
+          start: {
+            ok: false,
+            status: 409,
+            body: JSON.stringify(matched.item),
+            logs: startLogs,
+          },
+          pendingConfirmWaited: true,
+          pendingDecision: matched.state,
+        };
+      }
+      if (matched.state === "CONFIRMED") {
+        startLogs += `Phone confirmation CONFIRMED (persistedSkillId=${matched.persistedSkillId}).\n`;
+        pc.onResolvedSkillId?.(matched.persistedSkillId);
+        break;
+      }
+      if (opts.onProgress && now() - lastProgressAt >= PROGRESS_INTERVAL_MS) {
+        lastProgressAt = now();
+        const msg = matched.state === "PENDING" ? matched.summary : "waiting for phone confirmation";
+        opts.onProgress(lastProgressAt - startedAt, opts.timeoutMs, msg);
+      }
+      await sleep(pollIntervalMs);
+    }
+  }
+
   while (now() < deadline) {
     if (opts.signal?.aborted) {
       return {
@@ -448,6 +774,7 @@ export async function startThenWaitForSkill(opts: {
       return { kind: "start-failed", start: lastStart, pendingConfirmWaited };
     }
     if (lastStart.ok || isAlreadyRunningFailure(lastStart.status, lastStart.body)) {
+      const executionId = extractExecutionId(lastStart.body);
       const waited = await waitForSkillTerminal({
         getStatus: opts.getStatus,
         getLog: opts.getLog,
@@ -457,6 +784,7 @@ export async function startThenWaitForSkill(opts: {
         sleep,
         now,
         initialStatusText: lastStart.body,
+        executionId,
         signal: opts.signal,
         onProgress: opts.onProgress
           ? // Report elapsed from the confirm phase start so progress never goes backwards.

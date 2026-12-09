@@ -27,7 +27,7 @@ description: >-
 
 - 手机开启 MCP 服务并复制连接信息（快游大师 3.0.0+：技能库顶栏「MCP」胶囊，或 我的 → 应用设置 → 开发者与高阶协同 → 电脑 AI 协同 (MCP)）
 - Node ≥ 20：`npm install -g autoace-cli@latest`
-- MCP 名 `autoace`；env 可选 `KUAIYOU_DEVICE_IP`（含端口）与 `KUAIYOU_MCP_PAIRING_CODE`。`pair_device` 成功后写入本机 `~/.config/autoace/device.json`，冷启动不必改 mcp.json。同网；无 USB 自动发现
+- MCP 名 `autoace`；env 可选 `KUAIYOU_DEVICE_IP`（含端口）与 `KUAIYOU_MCP_PAIRING_CODE`。`pair_device` 成功后写入本机 `~/.config/autoace/device.json`，冷启动不必改 mcp.json。支持局域网同网直连，或开启 App 仅 USB 模式后在电脑执行 `adb forward tcp:8765 tcp:8765` 连接 `127.0.0.1:8765`（无自动 USB 发现）
 - Skill：`npx -y skills add kuaiyou-app/kuaiyou-open-source --skill autoace -g -y`
 - 配对码不进仓库
 
@@ -80,11 +80,11 @@ Cursor MCP 面板显示 ready / 工具列表可见，**不等于** stdio 通道�
 
 ## Skills flow
 
-1. `get_kuaiyou_prompts` + `get_kuaiyou_schema`（快游大师 3.0.0+ 优先 `get_kuaiyou_schema(version: 2)` 拉取 SkillV2 嵌套积木契约；也支持紧凑 V2 DSL 配合 `hydrate_kuaiyou_skill` 展开，或用 `get_skill(format: "compact")` 读取已有技能节省 token）。缺 prompts（404）→ **停**，请用户升级 App；禁止用本仓库 / craft.md 当权威提示词。
+1. `get_kuaiyou_prompts(scope: "compact")` + `get_kuaiyou_schema(version: 2)`（写技能推荐传 `scope: "compact"` 省 ~70% token；快游大师 3.0.0+ 优先 `version: 2` 拉取 SkillV2 嵌套积木契约；也支持紧凑 V2 DSL 配合 `hydrate_kuaiyou_skill` 展开，或用 `get_skill(format: "compact")` 读取已有技能，用 `list_skills(includeComponents: true)` 查看已有组件与配额）。缺 prompts（404）→ **停**，请用户升级 App；禁止用本仓库 / craft.md 当权威提示词。
 2. 用返回的 `skill.template` 填 `{{userRequirement}}` 作为生成规则。执行 `skill.agentMust`（先契约、能看屏则看屏、产出完整技能 JSON、validate 再 push）。**不要**执行 `clipboardMust`（那是手机剪贴板外壳）。**忽略未知字段**；禁止把 prompts 正文写入仓库或当缓存。
-3. 看屏优先 `observe_screen`；无此工具则 `capture_screenshot` + `get_ui_tree`。不要默认拉取完整 UI 树。遇到无障碍树空白的自绘界面/Canvas（如小游戏、画布控件），改用视觉探针 `ocr_screen` / `color_probe`，并在推送整套技能前用 `probe_selector` 单点实测选择器。
-4. `validate_kuaiyou_skill`（自动识别 V1 / V2 / 紧凑 V2 DSL 并联动设备校验）→ `push_reactive_skill`（`skillJson` 可以是 JSON 字符串或 `.json` 文件路径；首次导入须手机确认，若 App 本次会话已开启已确认技能的热更新信任，设备会返回 `pendingConfirm: false, applied: true` 即时生效；CLI 自身**不能**跳过 App 首次确认框。可带 `run: true`、`args` 传参、`debug: true` 采集结构化 V2 步骤 trace）。
-5. 点偏：看上一步返回的 log / 截屏，或 `run_skill`（`wait: true`，3.0.0+ 可传 `args` 与 `debug: true`）/ `get_execution_log`（查 `lastDebugReport`）/ 再 `observe_screen` 或 `probe_selector` 对照后改 JSON 再推。
+3. 看屏优先 `observe_screen`（v1.2.0 默认请求紧凑树 `?compact=true` 与缩图 `?maxWidth=540&quality=65` 省 ~70% token；仅当需要精确像素 `bounds` 时传 `compact: false`）；无此工具则 `capture_screenshot` + `get_ui_tree`。不要默认拉取完整 UI 树。遇到无障碍树空白的自绘界面/Canvas（如小游戏、画布控件），改用视觉探针 `ocr_screen` / `color_probe`，并在推送整套技能前用 `probe_selector` 单点实测选择器。
+4. `validate_kuaiyou_skill`（自动识别 V1 / V2 / 紧凑 V2 DSL 并联动设备校验）→ `push_reactive_skill`（`skillJson` 可以是 JSON 字符串或 `.json` 文件路径；首次导入返回 `pendingConfirm: true` 与 `pendingTicket` 须手机确认，可用 `get_pending_confirm` 查确认状态；若请求 ID 撞上受保护内置/市场资产，设备会自动重映射并在响应返回 `idRemapped: true` 与新 `skillId` / `assignedSkillId`，后续操作**必须**使用新的生效 ID；若同会话已开启热更新信任则即时生效 `pendingConfirm: false, applied: true`；CLI 自身**不能**跳过 App 首次确认框。可带 `run: true`、`args` 传参、`debug: true` 采集结构化 V2 步骤 trace，并在单次调用内自动携带幂等键防重试双跑）。
+5. 点偏：看上一步返回的 log / 截屏，或 `run_skill`（`wait: true`，自动携带单次幂等键且瞬时快技能秒级结束；3.0.0+ 可传 `args` 与 `debug: true`）/ `get_execution_log`（可传 `executionId` 精准隔离单次运行日志与 `lastDebugReport`）/ 再 `observe_screen` 或 `probe_selector` 对照后改 JSON 再推。删除存量用户技能/组件会移入手机端 7 天回收站；官方预置（`builtin_*`）与只读受保护资产通过 MCP 删除返回 `403 protected_asset`，仅支持在手机端删除。
 
 禁止：`agentId`、`readText`、`setClipboard`、`askAgent`；V2 节点层无 `forEach` / `continue` kind（遍历请用 `repeat` 的 `mode: "each"`）。
 
