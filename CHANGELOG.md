@@ -4,6 +4,29 @@
 
 ## Unreleased
 
+## [1.1.0] - Unreleased（适配快游大师 3.0.0）
+
+### Added
+
+- **SkillV2（`schema_version: 2`）与紧凑 V2 DSL 完整支持**：
+  - `get_kuaiyou_schema` 新增可选参数 `version`（`1` | `2`，默认 `1`），支持拉取快游大师 3.0.0 `/api/mcp/schema?version=2` 嵌套积木权威契约。
+  - 新增 `hydrate_kuaiyou_skill`（`POST /api/mcp/hydrate`）：将紧凑 V2 DSL 展开为标准 `SkillV2` JSON。
+  - 新增 `get_skill`（`GET /api/mcp/skills/{id}`，支持 `format: "canonical" | "compact"`）：拉取单条技能，`compact` 视图可节省约 75–80% 上下文 token。
+  - `validate_kuaiyou_skill` 与 `push_reactive_skill` 自动识别 V1 / V2 / 紧凑 V2 DSL，V2/紧凑载荷联动端侧 `POST /api/mcp/validate` 返回结构校验结果与 `repairs`。
+- **自绘界面 / Canvas 视觉探针三件套**（快游大师 3.0.0+）：
+  - 新增 `ocr_screen`（`GET/POST /api/mcp/ocr_screen`，支持归一化 `roi`）、`color_probe`（`POST /api/mcp/color_probe`）与 `probe_selector`（`POST /api/mcp/probe_selector`），默认 15s 超时。
+- **调试传参与结构化 Trace**：
+  - `run_skill` 与 `push_reactive_skill` 新增可选参数 `args`（SkillV2 输入参数覆写）与 `debug: true`（走 `POST /api/mcp/debug_run` 采集结构化 `lastDebugReport`）。
+  - `push_reactive_skill` 识别 3.0.0 会话信任热更新响应（`pendingConfirm: false, applied: true`），避免无谓等待确认重试（首次导入仍须手机确认）。
+- 新增 V2 示例 `examples/03_V2按顺序做打开应用并等待.json`。
+
+### Changed
+
+- `contract-schema-validator` 新增对 SkillV2 `Node` 层 `kind` 判别字段的错误分支折叠，V2 校验失败时仅聚焦真实出错路径，不再输出兄弟节点噪音。
+- `deviceRejected` 新增 HTTP `426`（`needs_upgrade`，技能依赖新版 App）与 `413`（请求体超 2MB 上限）精准提示，并补充 `429` 重操作并发限流说明。
+- `scripts/build-skill-index.js` 支持对 V2 技能生成 `V2_SEQUENCE` / `V2_WHEN_SEEN` / `SKILL_V2` 索引类型。
+- 同步更新 `agent-skills/autoace/`（覆盖全部 25 个 MCP 工具）及全套文档中的 3.0.0 App MCP 入口路径。
+
 ## [1.0.12] - 2026-10-01
 
 ### Fixed

@@ -196,6 +196,21 @@ export function bodyIndicatesPendingConfirm(body: string): boolean {
   return /pendingConfirm\s*"?\s*:\s*true/i.test(body);
 }
 
+/** True when Kuaiyou Master 3.0.0+ hot-reload auto-synced the skill without a confirmation dialog. */
+export function bodyIndicatesAppliedImmediately(body: string): boolean {
+  if (!body.trim()) return false;
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed === "object") {
+      const rec = parsed as { pendingConfirm?: unknown; applied?: unknown };
+      if (rec.applied === true && rec.pendingConfirm === false) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 export function isAlreadyRunningFailure(_status: number, body: string): boolean {
   return /already running|alreadyRunning|is already running|正在运行/i.test(body);
 }

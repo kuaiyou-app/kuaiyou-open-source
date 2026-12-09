@@ -65,10 +65,11 @@ test("sniffImageMime detects png and jpeg", () => {
   assert.equal(sniffImageMime(jpeg), "image/jpeg");
 });
 
-test("HttpStatusError carries the status code", () => {
+test("HttpStatusError carries the status code and optional body", () => {
   const { HttpStatusError } = require("../build/device.js");
-  const err = new HttpStatusError(404, "Not Found");
+  const err = new HttpStatusError(404, "Not Found", '{"status":"error","errorMessage":"技能不存在"}');
   assert.equal(err.status, 404);
+  assert.equal(err.body, '{"status":"error","errorMessage":"技能不存在"}');
   assert.equal(err.name, "HttpStatusError");
   assert.match(err.message, /HTTP 404 Not Found/);
   assert.ok(err instanceof Error);

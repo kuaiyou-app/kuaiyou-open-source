@@ -25,7 +25,7 @@ description: >-
 
 ## Prerequisites
 
-- 手机开启 MCP 服务并复制连接信息
+- 手机开启 MCP 服务并复制连接信息（快游大师 3.0.0+：技能库顶栏「MCP」胶囊，或 我的 → 应用设置 → 开发者与高阶协同 → 电脑 AI 协同 (MCP)）
 - Node ≥ 20：`npm install -g autoace-cli@latest`
 - MCP 名 `autoace`；env 可选 `KUAIYOU_DEVICE_IP`（含端口）与 `KUAIYOU_MCP_PAIRING_CODE`。`pair_device` 成功后写入本机 `~/.config/autoace/device.json`，冷启动不必改 mcp.json。同网；无 USB 自动发现
 - Skill：`npx -y skills add kuaiyou-app/kuaiyou-open-source --skill autoace -g -y`
@@ -72,21 +72,21 @@ Cursor MCP 面板显示 ready / 工具列表可见，**不等于** stdio 通道�
 
 1. 收集配对材料（全文最佳；也可结构化 `host`/`port`/`code`/`deviceLabel`）
 2. 尝试 `pair_device`，传入 `connectionInfo`（及可选结构化字段）。CLI 会用材料中的地址/配对码覆盖本进程目标，并写入本机配置（默认 `~/.config/autoace/device.json`）。**不必**为了换地址去改 mcp.json 或重载 MCP。
-3. 工具返回「设备已断开或地址已失效」、超时或连不上 → **先认断开**：请用户到 App 设置 → MCP 服务 重新复制「复制给 Agent」，再调用 `pair_device`（`connectionInfo` 全文）。成功即覆盖本机保存的目标。**不要**用旧 IP 继续截屏/schema，也不要把 curl 打旧地址当成已恢复。
-4. HTTP `401` / `429` → 配对码错或限流，复制**当前**码；不要说成设备掉线。HTTP `404`（health 通但业务路由无）→ 升级 App，不是断开。
+3. 工具返回「设备已断开或地址已失效」、超时或连不上 → **先认断开**：请用户到 App 技能库顶栏「MCP」胶囊（或 我的 → 应用设置 → 开发者与高阶协同 → 电脑 AI 协同 (MCP)）重新复制「复制给 Agent」，再调用 `pair_device`（`connectionInfo` 全文）。成功即覆盖本机保存的目标。**不要**用旧 IP 继续截屏/schema，也不要把 curl 打旧地址当成已恢复。
+4. HTTP `401` / `429` → 配对码错或限流（含重操作并发上限），复制**当前**码或按 `Retry-After` 等待；不要说成设备掉线。HTTP `404`（health 通但业务路由无）或 `426`（技能依赖更高版本 App）→ 升级 App，不是断开。
 5. 若工具调用报 `Not connected`、或进程已死但 UI 仍 ready → 走上方 Cursor 重载步骤（stdio 死通道）。换地址本身不需要这一层。
 6. 无论 MCP 或 curl：向用户展示配对摘要（地址、设备画像、**默认主路径**能力）。不要把 `plans_*` 平铺成并列主功能。无「设备：」行则请补贴。curl 仅在无 MCP 进程时作兜底，且必须打**当前** App 地址。
 7. 同条已有任务则继续，否则等待。
 
 ## Skills flow
 
-1. `get_kuaiyou_prompts` + `get_kuaiyou_schema`。缺 prompts（404）→ **停**，请用户升级 App；禁止用本仓库 / craft.md 当权威提示词。
+1. `get_kuaiyou_prompts` + `get_kuaiyou_schema`（快游大师 3.0.0+ 优先 `get_kuaiyou_schema(version: 2)` 拉取 SkillV2 嵌套积木契约；也支持紧凑 V2 DSL 配合 `hydrate_kuaiyou_skill` 展开，或用 `get_skill(format: "compact")` 读取已有技能节省 token）。缺 prompts（404）→ **停**，请用户升级 App；禁止用本仓库 / craft.md 当权威提示词。
 2. 用返回的 `skill.template` 填 `{{userRequirement}}` 作为生成规则。执行 `skill.agentMust`（先契约、能看屏则看屏、产出完整技能 JSON、validate 再 push）。**不要**执行 `clipboardMust`（那是手机剪贴板外壳）。**忽略未知字段**；禁止把 prompts 正文写入仓库或当缓存。
-3. 看屏优先 `observe_screen`；无此工具则 `capture_screenshot` + `get_ui_tree`。不要默认拉取完整 UI 树。
-4. `validate_kuaiyou_skill` → `push_reactive_skill`（`skillJson` 可以是 JSON 字符串或 `.json` 文件路径，与 validate 相同；须手机确认。`run: true` 时 CLI 会等你确认后启动并等到结束/失败，返回 log 摘要；失败带截屏。CLI **不能**跳过 App 确认框。）
-5. 点偏：看上一步返回的 log / 截屏，或 `run_skill`（`wait: true`）/ `get_execution_log` / 再 `observe_screen` 对照后改 JSON 再推。
+3. 看屏优先 `observe_screen`；无此工具则 `capture_screenshot` + `get_ui_tree`。不要默认拉取完整 UI 树。遇到无障碍树空白的自绘界面/Canvas（如小游戏、画布控件），改用视觉探针 `ocr_screen` / `color_probe`，并在推送整套技能前用 `probe_selector` 单点实测选择器。
+4. `validate_kuaiyou_skill`（自动识别 V1 / V2 / 紧凑 V2 DSL 并联动设备校验）→ `push_reactive_skill`（`skillJson` 可以是 JSON 字符串或 `.json` 文件路径；首次导入须手机确认，若 App 本次会话已开启已确认技能的热更新信任，设备会返回 `pendingConfirm: false, applied: true` 即时生效；CLI 自身**不能**跳过 App 首次确认框。可带 `run: true`、`args` 传参、`debug: true` 采集结构化 V2 步骤 trace）。
+5. 点偏：看上一步返回的 log / 截屏，或 `run_skill`（`wait: true`，3.0.0+ 可传 `args` 与 `debug: true`）/ `get_execution_log`（查 `lastDebugReport`）/ 再 `observe_screen` 或 `probe_selector` 对照后改 JSON 再推。
 
-禁止：`agentId`、`readText`、`setClipboard`、`askAgent`。
+禁止：`agentId`、`readText`、`setClipboard`、`askAgent`；V2 节点层无 `forEach` / `continue` kind（遍历请用 `repeat` 的 `mode: "each"`）。
 
 ## Plans flow
 
