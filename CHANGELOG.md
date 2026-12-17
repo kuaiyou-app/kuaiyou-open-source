@@ -4,7 +4,28 @@
 
 ## Unreleased
 
-## [1.1.0] - Unreleased（适配快游大师 3.0.0）
+## [1.2.0] - 2026-12-17
+
+1.1.0 未单独发布到 npm，与本版一起发布（`npm i -g autoace-cli@1.2.0`）。
+
+### Added
+
+- 新增 `get_pending_confirm` 工具：查询「待手机确认」的导入状态。`push_reactive_skill` 会解析返回的 `skillId` / `assignedSkillId` 与 `pendingTicket`，确认被拒绝或失败时立即返回，确认通过后再进入可重试的运行流程。
+- `run_skill` 与 `push_reactive_skill(run=true)` 支持单次调用的 `idempotencyKey`，重试不会重复执行；`get_execution_log` 支持透传 `executionId`。
+- 新增工具参数：`get_kuaiyou_prompts(scope)`、`list_skills(includeComponents)`、`delete_skill(force)`（附回收站说明）、`capture_screenshot(maxWidth, quality)`，截图响应附带屏幕尺寸信息。
+
+### Changed
+
+- `observe_screen` 默认请求紧凑屏幕树（`compact=true`）与压缩截图（`maxWidth=540&quality=65`），减少上下文 token；可传 `compact=false` 取回完整树。兼容平铺树、外层 `tree` 包裹与旧版树结构，过滤零尺寸节点。
+- 读取并缓存 `/api/mcp/health` 的 `capabilities` / `bindMode` / `lanReachable`，旧版 App 不支持新接口（返回 404）时自动降级，不报错。
+- 调试执行严格按 `executionId` 区分本次与历史执行记录，识别 `completedImmediately` / `executionStatus` 终态。
+- 同步更新 `agent-skills/autoace/`（覆盖全部 26 个 MCP 工具）。
+
+### Fixed
+
+- `observe_screen` 漏认可点击节点（`isClickable`）。
+
+## [1.1.0] - 2026-12-17（未单独发布，随 1.2.0 发布；适配快游大师 3.0.0）
 
 ### Added
 
