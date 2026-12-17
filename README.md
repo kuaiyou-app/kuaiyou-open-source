@@ -36,7 +36,7 @@ Android 客户端（无障碍执行引擎）为闭源，请在应用商店搜索
 
 ### 让 Agent 来搞定（推荐）
 
-手机先装快游大师，打开 **设置 → 高级设置 → MCP 服务**。把下面整段发给 Cursor / Claude Code / Codex：
+手机先装快游大师（**3.0.0+** 推荐；支持 SkillV2 嵌套积木、紧凑 V2 DSL 与视觉探针），打开 **技能库顶栏「MCP」胶囊**（或 **我的 → 应用设置 → 开发者与高阶协同 → 电脑 AI 协同 (MCP)**）。把下面整段发给 Cursor / Claude Code / Codex：
 
 ```
 帮我安装快游大师 CLI 与 Agent Skill，并配置 MCP：
@@ -79,11 +79,12 @@ env:
 | **打开应用** | 「看一下当前屏幕，写一个打开微信并等到首页出现的技能，校验后推到手机。」 |
 | **关弹窗** | 「写一个技能：出现更新/确认类弹窗就点关闭或确认，跑完把 log 给我。」 |
 | **文案签到** | 「屏幕出现『签到』时点一次就结束。先 observe_screen，再 validate 后 push，run:true 等到结束。」 |
-| **点偏了再改** | 「没点中。用刚才的 log 和截屏改选择器，再推一版。」 |
+| **点偏了再改** | 「没点中。用刚才的 log（`debug: true`）和截屏改选择器，再推一版。」 |
+| **自绘界面 / Canvas** | 「先用 `ocr_screen` / `color_probe` 看一下画面，再用 `probe_selector` 实测选择器，最后生成 SkillV2 推送。」 |
 
-默认主路径：`pair_device` → `observe_screen` → `get_kuaiyou_prompts` + `get_kuaiyou_schema` → `validate_kuaiyou_skill` → `push_reactive_skill`（可 `run: true` 等到结束；失败带截屏）。完整工具表见 Agent Skill [reference.md](./agent-skills/autoace/reference.md)。领域教练 `plans_*` 仅在你明确要求学习计划时使用。
+默认主路径：`pair_device` → `observe_screen`（自绘/Canvas 可用 `ocr_screen` / `color_probe` + `probe_selector`）→ `get_kuaiyou_prompts` + `get_kuaiyou_schema(version: 2)` → `validate_kuaiyou_skill` → `push_reactive_skill`（可带 `run: true` / `args` / `debug: true` 等到结束；失败带截屏）。完整工具表（25 个工具）见 Agent Skill [reference.md](./agent-skills/autoace/reference.md)。领域教练 `plans_*` 仅在你明确要求学习计划时使用。
 
-禁止：`readText` / `setClipboard` / `askAgent`；读写用 `storeValue`。契约只认当前连接的 App，不要把仓库 JSON 当 Schema。
+禁止：`readText` / `setClipboard` / `askAgent`；读写用 `storeValue`；V2 节点层无 `forEach` / `continue` kind（遍历请用 `repeat` 的 `mode: "each"`）。契约只认当前连接的 App，不要把仓库 JSON 当 Schema。
 
 ---
 

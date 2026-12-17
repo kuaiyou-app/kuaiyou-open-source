@@ -24,6 +24,12 @@ type VerboseErrorObject = ErrorObject & {
       type?: {
         const?: unknown;
       };
+      kind?: {
+        const?: unknown;
+      };
+      mode?: {
+        const?: unknown;
+      };
     };
   };
 };
@@ -88,6 +94,14 @@ function contextKind(input: unknown, path: ContractIssuePath): string {
       ? "forEach source"
       : "source";
   }
+  if (
+    label === "body" ||
+    /\.items\[\d+\]$/.test(label) ||
+    /\.then\[\d+\]$/.test(label) ||
+    /\.else\[\d+\]$/.test(label)
+  ) {
+    return "V2 block";
+  }
   if (label === "termination" || label.endsWith(".termination")) return "termination";
   return "value";
 }
@@ -120,29 +134,48 @@ function shouldDropGenericUnionError(error: ErrorObject, allErrors: ErrorObject[
   );
 }
 
-function expectedDiscriminator(error: ErrorObject): string | null {
+function expectedDiscriminator(
+  error: ErrorObject
+): { key: "type" | "kind" | "mode"; value: string } | null {
   const verboseError = error as VerboseErrorObject;
-  const value = verboseError.parentSchema?.properties?.type?.const ?? verboseError.parentSchema?.const;
-  return typeof value === "string" ? value : null;
+  const typeConst = verboseError.parentSchema?.properties?.type?.const;
+  if (typeof typeConst === "string") return { key: "type", value: typeConst };
+  const kindConst = verboseError.parentSchema?.properties?.kind?.const;
+  if (typeof kindConst === "string") return { key: "kind", value: kindConst };
+  const modeConst = verboseError.parentSchema?.properties?.mode?.const;
+  if (typeof modeConst === "string") return { key: "mode", value: modeConst };
+  if (typeof verboseError.parentSchema?.const === "string") {
+    const path = parsePointer(error.instancePath);
+    const tail = path[path.length - 1];
+    if (tail === "kind" || tail === "type" || tail === "mode") {
+      return { key: tail, value: verboseError.parentSchema.const };
+    }
+  }
+  return null;
 }
 
-function actualDiscriminator(input: unknown, error: ErrorObject): string | null {
+function actualDiscriminator(
+  input: unknown,
+  error: ErrorObject,
+  key: "type" | "kind" | "mode"
+): string | null {
   const path = parsePointer(error.instancePath);
   const candidatePath =
-    error.keyword === "const" && path[path.length - 1] === "type"
+    error.keyword === "const" && path[path.length - 1] === key
       ? path.slice(0, -1)
       : path;
   const candidate = getAtPath(input, candidatePath);
   if (!candidate || typeof candidate !== "object") return null;
-  const value = (candidate as Record<string, unknown>).type;
+  const value = (candidate as Record<string, unknown>)[key];
   return typeof value === "string" ? value : null;
 }
 
 function shouldDropMismatchedBranchError(input: unknown, error: ErrorObject): boolean {
   if (!["required", "additionalProperties", "const"].includes(error.keyword)) return false;
   const expected = expectedDiscriminator(error);
-  const actual = actualDiscriminator(input, error);
-  return expected !== null && actual !== null && expected !== actual;
+  if (!expected) return false;
+  const actual = actualDiscriminator(input, error, expected.key);
+  return actual !== null && expected.value !== actual;
 }
 
 function filterSchemaErrors(input: unknown, errors: ErrorObject[] | null | undefined): ErrorObject[] {
@@ -156,8 +189,17 @@ function filterSchemaErrors(input: unknown, errors: ErrorObject[] | null | undef
 
 function formatRequiredMessage(input: unknown, parentPath: ContractIssuePath, field: string): string {
   const parent = getAtPath(input, parentPath);
-  if (parent && typeof parent === "object" && typeof (parent as Record<string, unknown>).type === "string") {
-    return `type "${(parent as Record<string, unknown>).type}" requires "${field}"`;
+  if (parent && typeof parent === "object") {
+    const rec = parent as Record<string, unknown>;
+    if (typeof rec.type === "string") {
+      return `type "${rec.type}" requires "${field}"`;
+    }
+    if (typeof rec.kind === "string") {
+      return `kind "${rec.kind}" requires "${field}"`;
+    }
+    if (typeof rec.mode === "string") {
+      return `mode "${rec.mode}" requires "${field}"`;
+    }
   }
   return `"${field}" is required`;
 }
@@ -181,8 +223,17 @@ function formatIssue(input: unknown, error: ErrorObject): ContractValidationIssu
     }
   } else if (error.keyword === "oneOf" || error.keyword === "anyOf") {
     const current = getAtPath(input, path);
-    if (current && typeof current === "object" && typeof (current as Record<string, unknown>).type === "string") {
-      message = `unknown or invalid ${contextKind(input, path)} type "${(current as Record<string, unknown>).type}"`;
+    if (current && typeof current === "object") {
+      const rec = current as Record<string, unknown>;
+      if (typeof rec.type === "string") {
+        message = `unknown or invalid ${contextKind(input, path)} type "${rec.type}"`;
+      } else if (typeof rec.kind === "string") {
+        message = `unknown or invalid ${contextKind(input, path)} kind "${rec.kind}"`;
+      } else if (typeof rec.mode === "string") {
+        message = `unknown or invalid ${contextKind(input, path)} mode "${rec.mode}"`;
+      } else {
+        message = `does not match the ${contextKind(input, path)} contract`;
+      }
     } else {
       message = `does not match the ${contextKind(input, path)} contract`;
     }

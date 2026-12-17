@@ -1,8 +1,10 @@
 import { createContractValidator, type ContractValidator } from "./contract-schema-validator.js";
 import { ensureDevicePaired, httpGetText } from "./device.js";
 
-/** Skill contract — GET /api/mcp/schema */
+/** Skill v1 contract — GET /api/mcp/schema */
 export const SKILL_SCHEMA_PATH = "/api/mcp/schema";
+/** Skill v2 contract (Kuaiyou Master 3.0.0+) — GET /api/mcp/schema?version=2 */
+export const SKILL_V2_SCHEMA_PATH = "/api/mcp/schema?version=2";
 /** Learning-plan contract — GET /api/mcp/plans/schema (never mirrored into this repo) */
 export const PLAN_SCHEMA_PATH = "/api/mcp/plans/schema";
 

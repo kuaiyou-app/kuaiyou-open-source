@@ -5,9 +5,9 @@
 ## Principles
 
 0. **规则认设备：** 生成规则以 `get_kuaiyou_prompts` 为准；字段以设备 schema 为准。忽略 prompts / schema 中的未知字段。本文只谈选择器策略与反模式，不是第二份动作表。禁止把 prompts 正文写入仓库。
-1. **先契约后草稿**：未调用 `get_kuaiyou_schema` 前不编造动作名或选择器字段。
-2. **先看屏再点**：优先 `observe_screen`（截屏 + 可交互节点）；无此工具再用 `get_ui_tree` / `capture_screenshot`。确认可交互节点后再写定位。
-3. **稳定位优于坐标**：优先文本、contentDescription、resourceId、语义/相对定位；避免绝对像素坐标（分辨率一变即失效）。
+1. **先契约后草稿**：未调用 `get_kuaiyou_schema`（3.0.0+ 优先 `version: 2`）前不编造动作名或选择器字段。
+2. **先看屏再点**：优先 `observe_screen`（截屏 + 可交互节点）；无此工具再用 `get_ui_tree` / `capture_screenshot`。遇到自绘界面/Canvas（无障碍树为空）时，用 `ocr_screen` / `color_probe` 取特征，并用 `probe_selector` 先单点实测命中再写进技能。
+3. **稳定位优于坐标**：优先文本、contentDescription、resourceId、语义/相对定位；自绘界面优先 OCR + ROI 或色块特征；避免绝对像素坐标（分辨率一变即失效）。
 4. **页面变了就重读**：目标 App 或快游升级后，重新拉 schema + UI，不要沿用旧 JSON 结构当真理。
 5. **小步可验证**：先最短路径能跑通，再加分支；每次改完必须 `validate_kuaiyou_skill`。
 
@@ -33,15 +33,15 @@
 ## Debug loop (required when taps miss)
 
 ```text
-observe_screen（无则 capture_screenshot / get_ui_tree）
-  → validate_kuaiyou_skill
-  → push_reactive_skill（run: true：等手机确认后自动 run，等到结束/失败，返回 log 摘要；失败带截屏）
-  → 或先 push 再 run_skill(wait: true)
+observe_screen（自绘/Canvas 界面改用 ocr_screen / color_probe + probe_selector）
+  → validate_kuaiyou_skill（紧凑 V2 可先 hydrate_kuaiyou_skill 查看标准展开）
+  → push_reactive_skill（run: true, debug: true：首次等手机确认后自动 run，同会话热更新则直接执行，返回 log 摘要；失败带截屏）
+  → 或先 push 再 run_skill(wait: true, debug: true, args: {...})
 ```
 
-仍须在手机上点确认。CLI 只做可观测等待，**不能**跳过 App 确认框，也不要宣称已免确认。
+首次导入仍须在手机上点确认；3.0.0+ 若用户已在 App 会话中信任本次热更新，设备会返回 `pendingConfirm: false, applied: true` 即时生效。CLI 自身**不能**跳过 App 首次确认框，也不要在设备返回 `pendingConfirm: true` 时宣称已免确认。
 
-点偏时优先怀疑：文案微变、列表多项同文案、弹层未关闭、动画未结束——用返回的截屏 / log / 再一次 `observe_screen` 当证据改，不要只靠猜。`get_skill_status` / `get_execution_log` 仍可用于不等待的中途查看。
+点偏时优先怀疑：文案微变、列表多项同文案、弹层未关闭、动画未结束——用返回的截屏 / log（3.0.0+ `debug: true` 后查 `get_execution_log` 中的 `lastDebugReport`）/ `probe_selector` / 再一次 `observe_screen` 当证据改，不要只靠猜。读取已有技能修改时优先 `get_skill(format: "compact")` 减少上下文占用。
 
 ## Learning plans
 

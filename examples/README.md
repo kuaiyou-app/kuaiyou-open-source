@@ -11,6 +11,10 @@
    - **Interrupts**：拦截版本更新等打断主流程的弹窗  
    - **文案点击**：屏幕出现「签到」时点击一次后结束，不用无限循环  
 
+3. **[03_V2按顺序做打开应用并等待.json](./03_V2按顺序做打开应用并等待.json)**（快游大师 3.0.0+）  
+   - **SkillV2 嵌套块**：演示 `schema_version: 2` + `body.kind: "sequence"` 顺序编排  
+   - 推送前请先通过 `get_kuaiyou_schema(version: 2)` 拉取设备权威 V2 契约，也可用紧凑 V2 DSL 配合 `hydrate_kuaiyou_skill` 展开调试  
+
 可导入的社区技能见 [`skills/`](../skills/)；引擎回归夹具在 `autoace-cli/fixtures/device/`，不要当示范抄。
 
 ## 如何运行

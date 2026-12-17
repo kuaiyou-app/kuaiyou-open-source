@@ -4,6 +4,17 @@ const path = require('path');
 const SKILLS_DIR = path.join(__dirname, '../skills');
 const OUTPUT_FILE = path.join(SKILLS_DIR, 'index.json');
 
+function resolveExecutionMode(skill) {
+  if (skill.executionMode) return skill.executionMode;
+  if (skill.schema_version === 2 || (skill.body && typeof skill.body === 'object')) {
+    const kind = skill.body && skill.body.kind;
+    if (kind === 'sequence') return 'V2_SEQUENCE';
+    if (kind === 'whenSeen') return 'V2_WHEN_SEEN';
+    return 'SKILL_V2';
+  }
+  return 'REACTIVE';
+}
+
 function createSkillIndex(skillsDir = SKILLS_DIR) {
   if (!fs.existsSync(skillsDir)) {
     throw new Error(`Skills directory not found: ${skillsDir}`);
@@ -23,7 +34,7 @@ function createSkillIndex(skillsDir = SKILLS_DIR) {
       id: skill.id,
       name: skill.name,
       description: skill.description || '',
-      executionMode: skill.executionMode || 'REACTIVE',
+      executionMode: resolveExecutionMode(skill),
       file,
     };
   });

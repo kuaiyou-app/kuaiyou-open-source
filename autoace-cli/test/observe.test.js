@@ -122,3 +122,96 @@ test("formatObserveSummary tells agents to prefer the compact view", () => {
   assert.match(text, /package: com\.ss\.android\.article\.news/);
   assert.match(text, /去签到/);
 });
+
+test("summarizeScreenTree handles compact tree (isClickable, scrollable, boundsPct, zero-size filter, omitted enabled=true)", () => {
+  const compactTree = {
+    className: "FrameLayout",
+    packageName: "com.demo.app",
+    screenWidth: 1080,
+    screenHeight: 2400,
+    orientation: "portrait",
+    aspectRatio: 0.45,
+    compact: true,
+    nodeCount: 4,
+    boundsPct: [0, 0, 1, 1],
+    children: [
+      {
+        className: "Button",
+        viewId: "com.demo.app:id/btn_ok",
+        text: "确认",
+        isClickable: true,
+        boundsPct: [0.1, 0.2, 0.9, 0.3],
+      },
+      {
+        className: "RecyclerView",
+        scrollable: true,
+        boundsPct: [0, 0.3, 1, 0.9],
+      },
+      {
+        className: "Button",
+        text: "不可点",
+        isClickable: true,
+        enabled: false,
+        boundsPct: [0.1, 0.9, 0.5, 0.95],
+      },
+      {
+        className: "View",
+        text: "零尺寸隐藏节点",
+        isClickable: true,
+        boundsPct: [0.5, 0.5, 0.5, 0.6],
+      },
+    ],
+  };
+
+  const summary = summarizeScreenTree(compactTree);
+  assert.equal(summary.packageName, "com.demo.app");
+  assert.deepEqual(summary.screen, { width: 1080, height: 2400 });
+  assert.equal(summary.orientation, "portrait");
+  assert.equal(summary.aspectRatio, 0.45);
+  assert.equal(summary.boundsApproxFromPct, true);
+  // Zero-size node (r <= l) must be filtered out even without raw pixel bounds
+  assert.equal(summary.nodes.length, 3);
+  assert.equal(summary.nodes.some((n) => n.text === "零尺寸隐藏节点"), false);
+
+  const btnOk = summary.nodes[0];
+  assert.equal(btnOk.clickable, true);
+  assert.equal(btnOk.enabled, undefined, "omitted enabled defaults to true");
+  assert.deepEqual(btnOk.centerPct, { x: 0.5, y: 0.25 });
+  assert.equal(btnOk.bounds.left, 108);
+  assert.equal(btnOk.bounds.right, 972);
+
+  const list = summary.nodes[1];
+  assert.equal(list.scrollable, true);
+
+  const disabledBtn = summary.nodes[2];
+  assert.equal(disabledBtn.enabled, false);
+
+  const text = formatObserveSummary(summary);
+  assert.match(text, /screen: 1080x2400 \(portrait, aspectRatio=0\.45\)/);
+  assert.match(text, /±1px/);
+  assert.match(text, /compact: false/);
+});
+
+test("summarizeScreenTree also traverses legacy outer tree wrapper if encountered", () => {
+  const wrapped = {
+    packageName: "com.wrapped.app",
+    screenWidth: 1000,
+    screenHeight: 2000,
+    tree: {
+      className: "FrameLayout",
+      children: [
+        {
+          className: "Button",
+          text: "提交",
+          isClickable: true,
+          boundsPct: [0.2, 0.4, 0.8, 0.5],
+        },
+      ],
+    },
+  };
+  const summary = summarizeScreenTree(wrapped);
+  assert.equal(summary.packageName, "com.wrapped.app");
+  assert.equal(summary.nodes.length, 1);
+  assert.equal(summary.nodes[0].text, "提交");
+  assert.equal(summary.nodes[0].clickable, true);
+});

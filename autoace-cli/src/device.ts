@@ -13,14 +13,17 @@ const DEFAULT_TEXT_RESPONSE_LIMIT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_IMAGE_RESPONSE_LIMIT_BYTES = 12 * 1024 * 1024;
 const DEFAULT_POST_RESPONSE_LIMIT_BYTES = 512 * 1024;
 
-/** Non-2xx response. Carries the status so callers can tell a missing route
- *  (404) apart from an unreachable device or a rejected pairing code. */
+/** Non-2xx response. Carries the status (and optional bounded error body) so
+ *  callers can tell a missing route (404 plain text) apart from a missing
+ *  resource or a rejected pairing code. */
 export class HttpStatusError extends Error {
   readonly status: number;
-  constructor(status: number, statusText: string) {
+  readonly body: string;
+  constructor(status: number, statusText: string, body = "") {
     super(`HTTP ${status} ${statusText}`);
     this.name = "HttpStatusError";
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -216,16 +219,64 @@ const HEALTH_PATH = "/api/mcp/health";
 const HEALTH_TTL_MS = 3000;
 const HEALTH_RETRIES = 1;
 const HEALTH_RETRY_DELAY_MS = 250;
+
+export type DeviceHealthSnapshot = {
+  protocolVersion?: string;
+  capabilities: ReadonlySet<string>;
+  bindMode?: string;
+  lanReachable?: boolean;
+  transport?: string;
+  recommendedTransport?: string;
+};
+
 let lastHealthOkAt = 0;
 let lastHealthBaseUrl: string | undefined;
+let lastHealthSnapshot: DeviceHealthSnapshot | undefined;
 
 function normalizedBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
 }
 
+function parseHealthSnapshot(status: number, body: string): DeviceHealthSnapshot | undefined {
+  if (status < 200 || status >= 300 || !body.trim().startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const caps = new Set<string>();
+    if (Array.isArray(parsed.capabilities)) {
+      for (const item of parsed.capabilities) {
+        if (typeof item === "string" && item.trim()) caps.add(item.trim());
+      }
+    }
+    return {
+      protocolVersion: typeof parsed.protocolVersion === "string" ? parsed.protocolVersion : undefined,
+      capabilities: caps,
+      bindMode: typeof parsed.bindMode === "string" ? parsed.bindMode : undefined,
+      lanReachable: typeof parsed.lanReachable === "boolean" ? parsed.lanReachable : undefined,
+      transport: typeof parsed.transport === "string" ? parsed.transport : undefined,
+      recommendedTransport:
+        typeof parsed.recommendedTransport === "string" ? parsed.recommendedTransport : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function getCachedDeviceHealth(baseUrl?: string): DeviceHealthSnapshot | undefined {
+  if (!lastHealthSnapshot) return undefined;
+  if (baseUrl && lastHealthBaseUrl !== normalizedBaseUrl(baseUrl)) return undefined;
+  return lastHealthSnapshot;
+}
+
+export function deviceHasCapability(capability: string, baseUrl?: string): boolean {
+  const snap = getCachedDeviceHealth(baseUrl);
+  return snap ? snap.capabilities.has(capability) : false;
+}
+
 function forgetDeviceHealth(): void {
   lastHealthOkAt = 0;
   lastHealthBaseUrl = undefined;
+  lastHealthSnapshot = undefined;
 }
 
 export function clearDevicePairingSession(): void {
@@ -285,7 +336,7 @@ export async function ensureDevicePaired(
     lastPairBody = "";
     return { reusedSession: false, legacyNoPairRoute: true, body: "" };
   }
-  throw new HttpStatusError(res.status, res.statusText || res.body.slice(0, 200));
+  throw new HttpStatusError(res.status, res.statusText || res.body.slice(0, 200), res.body);
 }
 
 // fetch() whose timeout covers the full response *including body consumption*.
@@ -298,8 +349,31 @@ export async function httpGetText(
 ): Promise<string> {
   return withAbort(timeoutMs, async (signal) => {
     const res = await fetch(url, { signal, headers: authHeaders() });
-    if (!res.ok) throw new HttpStatusError(res.status, res.statusText);
+    if (!res.ok) {
+      const errorBody = await readBodyTextOrEmpty(res, Math.min(maxBytes, 64 * 1024));
+      throw new HttpStatusError(res.status, res.statusText, errorBody);
+    }
     return (await readBodyLimited(res, maxBytes)).toString("utf8");
+  });
+}
+
+export async function httpGetBufferWithHeaders(
+  url: string,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  maxBytes = DEFAULT_IMAGE_RESPONSE_LIMIT_BYTES
+): Promise<{ buffer: Buffer; headers: Record<string, string> }> {
+  return withAbort(timeoutMs, async (signal) => {
+    const res = await fetch(url, { signal, headers: authHeaders() });
+    if (!res.ok) {
+      const errorBody = await readBodyTextOrEmpty(res, 64 * 1024);
+      throw new HttpStatusError(res.status, res.statusText, errorBody);
+    }
+    const headers: Record<string, string> = {};
+    res.headers.forEach((value, key) => {
+      headers[key.toLowerCase()] = value;
+    });
+    const buffer = await readBodyLimited(res, maxBytes);
+    return { buffer, headers };
   });
 }
 
@@ -308,11 +382,8 @@ export async function httpGetBuffer(
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   maxBytes = DEFAULT_IMAGE_RESPONSE_LIMIT_BYTES
 ): Promise<Buffer> {
-  return withAbort(timeoutMs, async (signal) => {
-    const res = await fetch(url, { signal, headers: authHeaders() });
-    if (!res.ok) throw new HttpStatusError(res.status, res.statusText);
-    return readBodyLimited(res, maxBytes);
-  });
+  const { buffer } = await httpGetBufferWithHeaders(url, timeoutMs, maxBytes);
+  return buffer;
 }
 
 export async function httpPostForm(
@@ -440,9 +511,10 @@ export async function ensureDeviceReachable(
   for (let attempt = 0; attempt <= HEALTH_RETRIES; attempt++) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_DELAY_MS));
     try {
-      await httpGetNoAuth(url, timeoutMs, 64 * 1024);
+      const res = await httpGetNoAuth(url, timeoutMs, 64 * 1024);
       lastHealthBaseUrl = endpoint;
       lastHealthOkAt = Date.now();
+      lastHealthSnapshot = parseHealthSnapshot(res.status, res.body);
       return;
     } catch (error) {
       if (!isDeviceUnreachable(error)) throw error;

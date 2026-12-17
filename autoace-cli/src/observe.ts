@@ -22,6 +22,8 @@ export type ObserveNode = {
   longClickable?: boolean;
   checkable?: boolean;
   editable?: boolean;
+  scrollable?: boolean;
+  enabled?: boolean;
   bounds?: ParsedBounds;
   centerPct?: { x: number; y: number };
 };
@@ -30,6 +32,9 @@ export type ObserveSummary = {
   packageName?: string;
   activity?: string;
   screen?: { width: number; height: number };
+  orientation?: string;
+  aspectRatio?: number;
+  boundsApproxFromPct?: boolean;
   nodeCount: number;
   interactiveCount: number;
   truncated: boolean;
@@ -87,6 +92,22 @@ function truthyFlag(value: unknown): boolean {
   return value === true || value === "true" || value === "True";
 }
 
+function falsyFlag(value: unknown): boolean {
+  return value === false || value === "false" || value === "False";
+}
+
+function positiveFiniteNumber(value: unknown): number | undefined {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function parseBoundsPct(value: unknown): [number, number, number, number] | undefined {
+  if (!Array.isArray(value) || value.length !== 4) return undefined;
+  const nums = value.map((v) => Number(v));
+  if (nums.some((n) => !Number.isFinite(n))) return undefined;
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
 function firstString(record: Record<string, unknown>, keys: string[]): string | undefined {
   for (const key of keys) {
     const value = record[key];
@@ -130,7 +151,7 @@ function coerceBounds(value: unknown): ParsedBounds | undefined {
 
 function childLists(record: Record<string, unknown>): unknown[] {
   const lists: unknown[] = [];
-  for (const key of ["children", "nodes", "node", "descendants", "windows"]) {
+  for (const key of ["children", "nodes", "node", "descendants", "windows", "tree"]) {
     const value = record[key];
     if (Array.isArray(value)) lists.push(...value);
     else if (value && typeof value === "object") lists.push(value);
@@ -141,16 +162,27 @@ function childLists(record: Record<string, unknown>): unknown[] {
 function isInteractive(record: Record<string, unknown>): boolean {
   return (
     truthyFlag(record.clickable) ||
+    truthyFlag(record.isClickable) ||
     truthyFlag(record.longClickable) ||
     truthyFlag(record.checkable) ||
     truthyFlag(record.editable) ||
+    truthyFlag(record.scrollable) ||
     truthyFlag(record.focusable)
   );
 }
 
-function toObserveNode(record: Record<string, unknown>, screen?: { width: number; height: number }): ObserveNode | null {
+function toObserveNode(
+  record: Record<string, unknown>,
+  screen?: { width: number; height: number }
+): { node: ObserveNode; derivedBoundsFromPct: boolean } | null {
   const bounds = coerceBounds(record.bounds);
-  if (bounds && (bounds.width <= 0 || bounds.height <= 0)) return null;
+  const boundsPct = parseBoundsPct(record.boundsPct);
+  if (bounds) {
+    if (bounds.width <= 0 || bounds.height <= 0) return null;
+  } else if (boundsPct) {
+    const [l, t, r, b] = boundsPct;
+    if (r <= l || b <= t) return null;
+  }
 
   const node: ObserveNode = {};
   const text = firstString(record, ["text", "label", "name"]);
@@ -162,10 +194,15 @@ function toObserveNode(record: Record<string, unknown>, screen?: { width: number
   if (desc) node.desc = desc.slice(0, 80);
   if (id) node.id = id;
   if (className) node.className = className;
-  if (truthyFlag(record.clickable)) node.clickable = true;
+  if (truthyFlag(record.clickable) || truthyFlag(record.isClickable)) node.clickable = true;
   if (truthyFlag(record.longClickable)) node.longClickable = true;
   if (truthyFlag(record.checkable)) node.checkable = true;
   if (truthyFlag(record.editable)) node.editable = true;
+  if (truthyFlag(record.scrollable)) node.scrollable = true;
+  // APP-11: compact mode omits enabled when true; only explicit false means disabled.
+  if (falsyFlag(record.enabled)) node.enabled = false;
+
+  let derivedBoundsFromPct = false;
   if (bounds) {
     node.bounds = bounds;
     if (screen && screen.width > 0 && screen.height > 0) {
@@ -173,13 +210,51 @@ function toObserveNode(record: Record<string, unknown>, screen?: { width: number
         x: Math.round((bounds.centerX / screen.width) * 1000) / 1000,
         y: Math.round((bounds.centerY / screen.height) * 1000) / 1000,
       };
+    } else if (boundsPct) {
+      const [l, t, r, b] = boundsPct;
+      node.centerPct = {
+        x: Math.round(((l + r) / 2) * 1000) / 1000,
+        y: Math.round(((t + b) / 2) * 1000) / 1000,
+      };
+    }
+  } else if (boundsPct) {
+    const [l, t, r, b] = boundsPct;
+    node.centerPct = {
+      x: Math.round(((l + r) / 2) * 1000) / 1000,
+      y: Math.round(((t + b) / 2) * 1000) / 1000,
+    };
+    if (screen && screen.width > 0 && screen.height > 0) {
+      const left = Math.round(l * screen.width);
+      const top = Math.round(t * screen.height);
+      const right = Math.round(r * screen.width);
+      const bottom = Math.round(b * screen.height);
+      node.bounds = {
+        left,
+        top,
+        right,
+        bottom,
+        width: Math.max(0, right - left),
+        height: Math.max(0, bottom - top),
+        centerX: Math.floor((left + right) / 2),
+        centerY: Math.floor((top + bottom) / 2),
+      };
+      derivedBoundsFromPct = true;
     }
   }
 
-  if (!node.text && !node.desc && !node.id && !node.clickable && !node.editable && !node.longClickable && !node.checkable) {
+  if (
+    !node.text &&
+    !node.desc &&
+    !node.id &&
+    !node.clickable &&
+    !node.editable &&
+    !node.longClickable &&
+    !node.checkable &&
+    !node.scrollable
+  ) {
     return null;
   }
-  return node;
+  return { node, derivedBoundsFromPct };
 }
 
 function walkNodes(value: unknown, visit: (record: Record<string, unknown>) => void): void {
@@ -212,18 +287,24 @@ export function summarizeScreenTree(tree: unknown, maxNodes = OBSERVE_MAX_NODES)
   const root = asRecord(tree) ?? {};
   const packageName = firstString(root, ["packageName", "package", "currentPackage", "appPackage", "pkg"]);
   const activity = firstString(root, ["activity", "activityName", "currentActivity"]);
-  const screen = inferScreen(tree);
+  const topWidth = positiveFiniteNumber(root.screenWidth);
+  const topHeight = positiveFiniteNumber(root.screenHeight);
+  const screen = topWidth && topHeight ? { width: Math.round(topWidth), height: Math.round(topHeight) } : inferScreen(tree);
+  const orientation = firstString(root, ["orientation"]);
+  const aspectRatio = positiveFiniteNumber(root.aspectRatio);
 
   const interactive: ObserveNode[] = [];
   const labeled: ObserveNode[] = [];
   let nodeCount = 0;
+  let boundsApproxFromPct = false;
 
   walkNodes(tree, (record) => {
     nodeCount += 1;
-    const node = toObserveNode(record, screen);
-    if (!node) return;
-    if (isInteractive(record)) interactive.push(node);
-    else if (node.text || node.desc) labeled.push(node);
+    const res = toObserveNode(record, screen);
+    if (!res) return;
+    if (res.derivedBoundsFromPct) boundsApproxFromPct = true;
+    if (isInteractive(record)) interactive.push(res.node);
+    else if (res.node.text || res.node.desc) labeled.push(res.node);
   });
 
   const preferred = interactive.length > 0 ? interactive : labeled;
@@ -232,6 +313,9 @@ export function summarizeScreenTree(tree: unknown, maxNodes = OBSERVE_MAX_NODES)
     packageName,
     activity,
     screen,
+    orientation,
+    aspectRatio,
+    ...(boundsApproxFromPct ? { boundsApproxFromPct: true } : {}),
     nodeCount,
     interactiveCount: interactive.length,
     truncated,
@@ -246,7 +330,24 @@ export function formatObserveSummary(summary: ObserveSummary, screenshotNote?: s
   ];
   if (summary.packageName) lines.push(`package: ${summary.packageName}`);
   if (summary.activity) lines.push(`activity: ${summary.activity}`);
-  if (summary.screen) lines.push(`screen: ${summary.screen.width}x${summary.screen.height}`);
+  if (summary.screen) {
+    const metaExtras: string[] = [];
+    if (summary.orientation) metaExtras.push(summary.orientation);
+    if (summary.aspectRatio !== undefined) metaExtras.push(`aspectRatio=${summary.aspectRatio}`);
+    lines.push(
+      `screen: ${summary.screen.width}x${summary.screen.height}${metaExtras.length ? ` (${metaExtras.join(", ")})` : ""}`
+    );
+  } else if (summary.orientation || summary.aspectRatio !== undefined) {
+    const metaExtras: string[] = [];
+    if (summary.orientation) metaExtras.push(`orientation=${summary.orientation}`);
+    if (summary.aspectRatio !== undefined) metaExtras.push(`aspectRatio=${summary.aspectRatio}`);
+    lines.push(`display: ${metaExtras.join(", ")}`);
+  }
+  if (summary.boundsApproxFromPct) {
+    lines.push(
+      "note: compact UI tree omits raw pixel bounds; reconstructed bounds carry ±1px rounding error (pass compact: false for exact pixel bounds)."
+    );
+  }
   if (screenshotNote) lines.push(screenshotNote);
   lines.push("");
   lines.push(JSON.stringify({ nodes: summary.nodes }, null, 2));

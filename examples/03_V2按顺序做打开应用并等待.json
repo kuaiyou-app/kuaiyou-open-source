@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "id": "demo_v2_open_app_and_wait",
+  "name": "示例 V2：打开应用并等待首页（嵌套积木）",
+  "description": "快游大师 3.0.0+ SkillV2 最小示例：通过 schema_version=2 与 body(kind=sequence) 按顺序打开目标应用、等待首页关键文案出现后提示完成。",
+  "pacingPreset": "STANDARD",
+  "limits": {
+    "maxStepsPerRound": 100,
+    "maxDurationMs": 60000
+  },
+  "body": {
+    "kind": "sequence",
+    "id": "root_seq",
+    "items": [
+      {
+        "kind": "action",
+        "id": "launch_target",
+        "action": {
+          "type": "launchApp",
+          "packageName": "com.tencent.mm",
+          "appName": "微信"
+        }
+      },
+      {
+        "kind": "wait",
+        "id": "wait_home_tab",
+        "until": {
+          "type": "elementVisible",
+          "target": {
+            "type": "text",
+            "text": "发现",
+            "matchMode": "EXACT"
+          }
+        },
+        "timeoutMs": 15000
+      },
+      {
+        "kind": "action",
+        "id": "notify_ready",
+        "action": {
+          "type": "notify",
+          "message": "首页已就绪",
+          "showText": true,
+          "speakVoice": false
+        }
+      }
+    ]
+  }
+}
